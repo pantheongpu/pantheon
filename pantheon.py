@@ -1211,6 +1211,166 @@ def summarize_ras_delta(delta, before=None, after=None):
     return {"status": "CLEAN", "details": [], "system_events": system_events}
 
 # --------------------------------------------------------------------------
+# What a published report says about the error counters.
+#
+# A report is published as it is written, so its error fields must not carry what
+# identifies the machine: PCI bus addresses name a slot in a host, and a kernel log
+# line adds a timestamp, a process id and a process name. The full snapshot, with
+# every address and every line, stays in the run's own ras.json. The result row
+# gets a version with the addresses replaced by what each device is to the GPU
+# ("gpu", "upstream1", ...) and every kernel line reduced to its kind.
+#
+# The row also carries what the delta cannot say: the absolute counters at the start
+# and end of the workload (a card that arrives with retired pages and then runs clean
+# shows no delta), which sources the system exposed (so "no Xid" can be told from "the
+# kernel log was not readable"), and the events as data.
+
+PCI_ADDRESS = re.compile(r"(?<![0-9a-fA-F])[0-9a-fA-F]{4}:[0-9a-fA-F]{2}:[0-9a-fA-F]{2}(?:\.[0-7])?(?![0-9a-fA-F])")
+LOG_TIMESTAMP = re.compile(r"^\d{4}-\d{2}-\d{2}T\S+\s+")
+XID_CODE = re.compile(r"\bXid\b\s*(?:\([^)]*\))?\s*:?\s*(\d+)", re.IGNORECASE)
+RAS_EVENT_TEXT = {
+    "poisoned": "poisoned TLP",
+    "uncorrected_nonfatal": "Uncorrected (Non-Fatal) error",
+    "uncorrected_fatal": "Uncorrected (Fatal) error",
+    "uncorrected": "Uncorrected error",
+    "corrected": "Corrected error",
+}
+MAX_PUBLIC_RAS_EVENTS = 20
+
+
+def pci_roles(snapshot):
+    """{bus address: role} for the GPU and the bridge ports above it, from one RAS snapshot.
+
+    The AER counters are read for the GPU and then for each port above it, nearest
+    first, so the order they were recorded in says which is which.
+    """
+    aer = (snapshot or {}).get("sources", {}).get("linux_pcie_aer", {})
+    roles = {}
+    found = re.search(r"PCI BDF (\S+)", str(aer.get("detail") or ""))
+    if found:
+        roles[found.group(1).lower()] = "gpu"
+    ports = 0
+    for key in aer.get("metrics", {}):
+        address = key.split("/", 1)[0].lower()
+        if PCI_ADDRESS.fullmatch(address) and address not in roles:
+            ports += 1
+            roles[address] = f"upstream{ports}"
+    return roles
+
+
+def redact_pci_addresses(text, roles=None):
+    """Replace every PCI bus address in text by the device's role, or "<pci-device>" when it has none."""
+    roles = roles or {}
+
+    def role_of(match):
+        found = match.group(0).lower()
+        if found in roles:
+            return roles[found]
+        for address, role in roles.items():
+            # An Xid line spells the address without its function: PCI:0000:01:00
+            if "." not in found and address.startswith(found + "."):
+                return role
+        return "<pci-device>"
+
+    return PCI_ADDRESS.sub(role_of, str(text))
+
+
+def ras_event_kind(line):
+    """("xid", code) or ("aer", severity) for one kernel log line about a device."""
+    match = XID_CODE.search(line)
+    if match:
+        return "xid", int(match.group(1))
+    low = line.lower()
+    if "poison" in low:
+        return "aer", "poisoned"
+    if "non-fatal" in low or "nonfatal" in low:
+        return "aer", "uncorrected_nonfatal"
+    if "fatal" in low:
+        return "aer", "uncorrected_fatal"
+    if "uncorrect" in low:
+        return "aer", "uncorrected"
+    if "corrected" in low:
+        return "aer", "corrected"
+    return "aer", "other"
+
+
+def public_ras_event_text(line, roles=None):
+    """A kernel log line as a report may carry it: its kind, never its address, time, process or text."""
+    kind, detail = ras_event_kind(line)
+    if kind == "xid":
+        return f"NVRM: Xid {detail}"
+    if detail in RAS_EVENT_TEXT:
+        return f"AER: {RAS_EVENT_TEXT[detail]}"
+    # A line that names no severity is kept, with its time and addresses removed, so it is not lost.
+    return redact_pci_addresses(LOG_TIMESTAMP.sub("", line.strip()), roles)[:160]
+
+
+def public_ras_details(details, roles=None):
+    """The RAS Error Delta parts of a result row, with no address or kernel log text in them."""
+    cleaned = []
+    for text in details:
+        if text.startswith("PCIe AER: "):
+            cleaned.append("PCIe AER: " + public_ras_event_text(text[len("PCIe AER: "):], roles))
+        else:
+            cleaned.append(redact_pci_addresses(text, roles))
+    return cleaned
+
+
+def public_ras_counters(before, after, roles=None):
+    """The supported counters that were not zero at the start and at the end of the workload.
+
+    Zero is left out to keep the row small; "RAS Sources" says how many counters each
+    source exposed, so a counter that is supported and absent here read zero.
+    """
+    counters = {"start": {}, "end": {}}
+    for which, snapshot in (("start", before), ("end", after)):
+        for source_name, source in sorted((snapshot or {}).get("sources", {}).items()):
+            for metric, item in sorted(source.get("metrics", {}).items()):
+                value = item.get("value")
+                if item.get("status") != "supported" or isinstance(value, bool) \
+                        or not isinstance(value, (int, float)) or not value:
+                    continue
+                counters[which][f"{source_name}.{redact_pci_addresses(metric, roles)}"] = value
+    return counters
+
+
+def public_ras_sources(snapshot):
+    """What the system exposed: each source's status and how many counters it read, and whether the kernel log was readable."""
+    sources = {}
+    snapshot_sources = (snapshot or {}).get("sources", {})
+    for name, source in sorted(snapshot_sources.items()):
+        counters = sum(1 for item in source.get("metrics", {}).values() if item.get("status") == "supported")
+        sources[name] = {"status": source.get("status", "unavailable"), "counters": counters}
+    sources["kernel_log"] = {"status": snapshot_sources.get("linux_pcie_aer", {}).get("event_status", "unavailable")}
+    return sources
+
+
+def public_ras_events(delta):
+    """The new kernel log events of a workload as data: scope ("gpu" or "system"), kind, and Xid code or AER severity."""
+    events = []
+    for scope, key in (("gpu", "new_aer_events"), ("system", "new_system_events")):
+        for line in delta.get(key, []):
+            kind, detail = ras_event_kind(line)
+            events.append({"scope": scope, "kind": kind, "code" if kind == "xid" else "severity": detail})
+    return events[:MAX_PUBLIC_RAS_EVENTS]
+
+
+# The three fields above hold structures. A report keeps them as JSON; the summary
+# table, summary.csv and summary.xlsx hold one value per cell (Excel cannot write a
+# dict), so the table gets them as JSON text and the console table leaves them out.
+RAS_STRUCTURED_FIELDS = ("RAS Counters", "RAS Sources", "RAS Events")
+
+
+def table_rows(rows):
+    """The result rows with every dict or list value as JSON text, for the summary table and its files."""
+    return [
+        {key: json.dumps(value, sort_keys=True) if isinstance(value, (dict, list)) else value
+         for key, value in row.items()}
+        for row in rows
+    ]
+
+
+# --------------------------------------------------------------------------
 # Verdict: what a run says about the card, in one word, with the evidence.
 #
 # A 46-row table is where the data lives; it is not what a renter or a buyer
@@ -4316,7 +4476,13 @@ def execute_test(test_name, gpu_ids, duration, mem_pct, platform, run_dir, monit
             json.dump(ras_report, handle, indent=2, cls=NumpyEncoder, allow_nan=False)
         ras_summary = summarize_ras_delta(ras_delta, ras_before_by_gpu.get(gpu, {}), ras_after)
         row["RAS Status"] = ras_summary["status"]
-        row["RAS Error Delta"] = " || ".join(ras_summary["details"]) or "None"
+        # The row is what gets published; the full snapshot is in ras.json.
+        ras_roles = pci_roles(ras_after)
+        ras_roles.update({a: r for a, r in pci_roles(ras_before_by_gpu.get(gpu, {})).items() if a not in ras_roles})
+        row["RAS Error Delta"] = " || ".join(public_ras_details(ras_summary["details"], ras_roles)) or "None"
+        row["RAS Counters"] = public_ras_counters(ras_before_by_gpu.get(gpu, {}), ras_after, ras_roles)
+        row["RAS Sources"] = public_ras_sources(ras_after)
+        row["RAS Events"] = public_ras_events(ras_delta)
         row["RAS Report"] = redact_host_paths(ras_path, build_paths=False)
         if ras_summary["status"] != "CLEAN":
             tprint(f"[RAS] GPU {gpu} {ras_summary['status']}: {row['RAS Error Delta']}")
@@ -4579,7 +4745,7 @@ def main():
         log(f"--- FINISHED TEST: {test.upper()} ---\n")
 
     # --- Report Generation ---
-    df = pd.DataFrame(final_results)
+    df = pd.DataFrame(table_rows(final_results))
     
     print("\n" + "="*80)
     print("FINAL SUMMARY REPORT")
@@ -4596,6 +4762,7 @@ def main():
         "Power Violation (s)", "Thermal Violation (s)", "Start Temp (C)", "Start Power (W)",
         "Start GPU Util (%)", "Start Mem Used (MiB)", "Start Clock (MHz)", "Start Mem Clock (MHz)",
         "Other GPU Processes", "Host Load 1m (start)",
+        *RAS_STRUCTURED_FIELDS,
     ]
     
     # CONSOLE: Abbreviate headers so the table fits horizontally

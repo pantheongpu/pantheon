@@ -416,6 +416,19 @@ human-readable `RAS Error Delta`, and the path to its JSON report under
 
 The snapshot covers NVIDIA ECC and PCIe error counters, AMD RAS and CPER
 records where their management tools expose them, and Linux PCIe AER events.
+
+A result also carries four fields that go into a published report, so none holds
+a PCI bus address, a kernel timestamp, a process id or kernel log text (the full
+snapshot, with all of them, stays in `ras.json`): `RAS Error Delta` names each
+device by its role (`gpu`, `upstream1`) and each kernel log line by its kind
+(`NVRM: Xid 79`, `AER: Corrected error`); `RAS Counters` holds the absolute
+values of the non-zero counters at the start and at the end of the workload, so a
+card that arrives with retired pages shows them even when none change; `RAS
+Sources` says which sources the system exposed and how many counters each read,
+and whether the kernel log was readable (no Xid in an unreadable log means
+nothing); and `RAS Events` lists the new kernel log events as data, each with a
+scope (`gpu`, or `system` when the line names no GPU under test) and an Xid code
+or an AER severity.
 `CLEAN` means supported counters did not change during the workload;
 `WARNING` records new correctable or recoverable events; `ERROR` records new
 uncorrectable, fatal, or poison events; and `UNAVAILABLE` means the platform
