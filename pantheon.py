@@ -2447,6 +2447,93 @@ def run_setting(environ=None):
     return text[:RUN_SETTING_MAX_CHARS].rstrip() or None
 
 
+# What the run executed inside of. A card behind a hypervisor or in a container is not the same measurement as a
+# bare-metal one (a virtual GPU hides counters, a hypervisor adds launch latency), so the report says which it was.
+# Names only: systemd-detect-virt prints short lowercase words (letters and hyphens), and anything else, such as
+# an address or a path, is dropped rather than published.
+VIRT_NAME = re.compile(r"[a-z][a-z-]{0,31}")
+
+
+def systemd_virt(flag, run=subprocess.run, which=shutil.which):
+    """What `systemd-detect-virt <flag>` says ("kvm", "amazon", "docker", "none"), None when it cannot say.
+
+    It exits 1 and prints "none" on a host with nothing to detect, so a failing exit status is not an error here.
+    The output is kept only when it looks like one of its short names.
+    """
+    if not which("systemd-detect-virt"):
+        return None
+    try:
+        result = run(["systemd-detect-virt", flag], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                     universal_newlines=True, timeout=10, check=False)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    text = (result.stdout or "").strip().lower()
+    return text if VIRT_NAME.fullmatch(text) else None
+
+
+def cpuinfo_hypervisor(path="/proc/cpuinfo"):
+    """True when the x86 "hypervisor" cpu flag is set, False when the flags line lacks it, None when unknown.
+
+    arm64 kernels print no flags line, and an unreadable file says nothing either.
+    """
+    try:
+        with open(path, encoding="utf-8", errors="replace") as handle:
+            for line in handle:
+                if line.lower().startswith("flags"):
+                    return "hypervisor" in line.partition(":")[2].split()
+    except OSError:
+        pass
+    return None
+
+
+def container_marker(roots=("/.dockerenv", "/run/.containerenv")):
+    """"docker" or "podman" from the marker file the runtime leaves in the container, None when there is none."""
+    for path, name in zip(roots, ("docker", "podman")):
+        if os.path.exists(path):
+            return name
+    return None
+
+
+def mps_daemon_running(proc_root="/proc"):
+    """True when an nvidia-cuda-mps process exists, False when none does, None where /proc cannot be listed.
+
+    The kernel cuts a process name to 15 characters, so nvidia-cuda-mps-control and -server both read
+    "nvidia-cuda-mps". A run inside a container sees only that container's processes.
+    """
+    try:
+        entries = os.listdir(proc_root)
+    except OSError:
+        return None
+    for entry in entries:
+        if not entry.isdigit():
+            continue
+        try:
+            with open(os.path.join(proc_root, entry, "comm"), encoding="utf-8", errors="replace") as handle:
+                if handle.read().strip().startswith("nvidia-cuda-mps"):
+                    return True
+        except OSError:
+            continue
+    return False
+
+
+def run_environment(virt=systemd_virt, hypervisor=cpuinfo_hypervisor, marker=container_marker, mps=mps_daemon_running):
+    """What the run executed inside of, for the report's `environment` key.
+
+    virtualization: the hypervisor's name ("kvm", "amazon", "microsoft"), "none" on bare metal, "vm" when only the
+      cpu flag says there is one, "N/A" when nothing could tell. container: the runtime's name or "none".
+    mps_running: whether an NVIDIA MPS daemon was running. Nothing here names the host: no host name, address or path.
+    """
+    vm = virt("--vm")
+    if vm is None:
+        flag = hypervisor()
+        vm = "N/A" if flag is None else ("vm" if flag else "none")
+    container = virt("--container")
+    if container is None:
+        container = marker() or "N/A"
+    running = mps()
+    return {"virtualization": vm, "container": container, "mps_running": "N/A" if running is None else running}
+
+
 def get_system_snapshot(platform_name):
     """Aggregates all system info into a dictionary.
 
@@ -2466,7 +2553,8 @@ def get_system_snapshot(platform_name):
         "cpu_info": "psutil_missing",
         "ram_info": "psutil_missing",
         "gpu_static_info": visible_gpu_static_info(get_gpu_static_info(platform_name)),
-        "toolkit_version": get_toolkit_version(platform_name)
+        "toolkit_version": get_toolkit_version(platform_name),
+        "environment": run_environment(),
     }
 
     declared_setting = run_setting()
@@ -3782,6 +3870,12 @@ def build_result_row(test_name, gpu, duration, mem_pct, throughput, unit, stats,
         "Start Mem Clock (MHz)": stats.get("start_mem_clk", "N/A"),
         "Other GPU Processes": stats.get("other_gpu_processes", "N/A"),
         "Host Load 1m (start)": stats.get("host_load_start", "N/A"),
+        # How steady the clock was, how much of the run it was near its rating, and how much traffic crossed the
+        # PCIe link. "N/A" where the clock, the rating or the counter was not readable, never a zero.
+        "Clock Stability (MHz)": stats.get("clock_stddev", "N/A"),
+        "Time Near Rated Clock (%)": stats.get("time_near_rated_pct", "N/A"),
+        "PCIe Tx Avg (MB/s)": stats.get("pcie_tx_avg", "N/A"),
+        "PCIe Rx Avg (MB/s)": stats.get("pcie_rx_avg", "N/A"),
     }
     if status != "PASS":
         row["Status"] = status
@@ -4598,6 +4692,7 @@ def main():
     avail_count = monitor.get_gpu_count()
     gpu_info = get_gpu_static_info(platform)
     monitor.temp_limits = {g.get("id"): g.get("temp_slowdown_c") for g in gpu_info}
+    monitor.rated_clocks = {g.get("id"): g.get("max_graphics_clock_mhz") for g in gpu_info}
     uuids_by_id = {g.get("id"): g.get("uuid") for g in gpu_info}
     visible = resolve_visible_devices(
         platform, avail_count, [uuids_by_id.get(index) for index in range(avail_count)],

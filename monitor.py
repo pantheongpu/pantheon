@@ -72,6 +72,8 @@ AMD_VOLTAGE_LABELS = {"vddgfx": "volts_core", "vddnb": "volts_soc"}
 # NVML enums, spelled out so a pynvml release that renames one does not take the reading with it.
 NVML_CLOCK_GRAPHICS = 0
 NVML_CLOCK_MEM = 2
+NVML_PCIE_UTIL_TX_BYTES = 0
+NVML_PCIE_UTIL_RX_BYTES = 1
 NVML_TEMPERATURE_THRESHOLD_SHUTDOWN = 0
 NVML_TEMPERATURE_THRESHOLD_SLOWDOWN = 1
 NVML_PERF_POLICY_POWER = 0
@@ -84,7 +86,7 @@ SYSFS_KFD_ROOT = "/sys/class/kfd/kfd/topology/nodes"
 DEVICE_SPEC_KEYS = (
     "max_graphics_clock_mhz", "max_memory_clock_mhz", "memory_bus_width_bits",
     "pcie_max_gen", "pcie_max_width", "cuda_cores", "compute_units", "vbios_version",
-    "persistence_mode", "compute_mode", "mig_mode", "power_limit_default", "power_limit_enforced",
+    "persistence_mode", "compute_mode", "mig_mode", "ecc_mode", "power_limit_default", "power_limit_enforced",
     "temp_slowdown_c", "temp_shutdown_c", "numa_node",
 )
 
@@ -93,7 +95,7 @@ _SMI_SPEC_FIELDS = {
     "max_graphics_clock_mhz": "clocks.max.gr", "max_memory_clock_mhz": "clocks.max.mem",
     "pcie_max_gen": "pcie.link.gen.max", "pcie_max_width": "pcie.link.width.max",
     "vbios_version": "vbios_version", "persistence_mode": "persistence_mode",
-    "compute_mode": "compute_mode", "mig_mode": "mig.mode.current",
+    "compute_mode": "compute_mode", "mig_mode": "mig.mode.current", "ecc_mode": "ecc.mode.current",
     "power_limit_default": "power.default_limit", "power_limit_enforced": "enforced.power.limit",
 }
 _SMI_NO_VALUE = ("", "n/a", "[n/a]", "not supported", "[not supported]", "[unknown error]")
@@ -126,6 +128,21 @@ def _smi_spec_field(index, field):
     except Exception:
         return None
     return _spec_number(out[0]) if out else None
+
+
+def ecc_state(value):
+    """"Enabled" or "Disabled" from what NVML or nvidia-smi says about ECC, None when the card does not say.
+
+    NVML answers a (current, pending) pair of 0/1; nvidia-smi prints "Enabled", "Disabled" or "[N/A]" (a card
+    with no ECC at all, such as a GeForce). Only the current state is read: a pending change is not what the run
+    used. "Not supported" is None, never "Disabled", because a card that cannot do ECC did not turn it off.
+    """
+    if isinstance(value, (tuple, list)):
+        value = value[0] if value else None
+    if isinstance(value, (int, float)):
+        return "Enabled" if value else "Disabled"
+    text = "" if value is None else str(value).strip().strip("[]").strip().lower()
+    return {"enabled": "Enabled", "disabled": "Disabled"}.get(text)
 
 
 def numa_node_of(bus_id, pci_root=SYSFS_PCI_ROOT):
@@ -188,6 +205,7 @@ def nvidia_device_specs(index, bus_id=None, nvml=None, smi_field=None, pci_root=
     mig = ask("nvmlDeviceGetMigMode")
     current = mig[0] if isinstance(mig, (tuple, list)) and mig else None
     found["mig_mode"] = None if current is None else ("Enabled" if current else "Disabled")
+    found["ecc_mode"] = ecc_state(ask("nvmlDeviceGetEccMode"))
 
     for key, value in found.items():
         if value is not None:
@@ -195,6 +213,8 @@ def nvidia_device_specs(index, bus_id=None, nvml=None, smi_field=None, pci_root=
     for key, field in _SMI_SPEC_FIELDS.items():
         if specs[key] == "N/A":
             value = smi(index, field)
+            if key == "ecc_mode":
+                value = ecc_state(value)
             if value is not None:
                 specs[key] = value
     node = numa_node_of(bus_id, pci_root)
@@ -312,7 +332,13 @@ class HardwareMonitor:
         self.thread = None
         self.warned = set()
         self.test_name = ""
-        
+        # The graphics clock each card is rated for, by GPU index; the caller sets it once the cards are described.
+        # Without it "time near rated clock" is N/A, not a guess.
+        self.rated_clocks = {}
+        # PCIe throughput is read on its own thread (see _pcie_loop), so it has its own series, by GPU index.
+        self.pcie_io = {}
+        self.pcie_thread = None
+
         # Initialize NVML (NVIDIA Native) if available
         self.nvml_active = False
         if self.platform == "CUDA" and self.has_nvidia_smi and pynvml:
@@ -419,6 +445,49 @@ class HardwareMonitor:
         self._begin_context(gpu_ids)
         self.thread = threading.Thread(target=self._loop, args=(gpu_ids,))
         self.thread.start()
+        self.pcie_io = {gid: {'tx': [], 'rx': [], 'elapsed': []} for gid in gpu_ids}
+        self.pcie_thread = None
+        if self.platform == "CUDA" and self.nvml_active:
+            self.pcie_thread = threading.Thread(target=self._pcie_loop, args=(gpu_ids,), daemon=True)
+            self.pcie_thread.start()
+
+    def _pcie_loop(self, gpu_ids):
+        """Host-to-GPU and GPU-to-host PCIe throughput, once a second, on a thread of its own.
+
+        NVML answers a throughput query by counting bytes over a 20 ms window, so each call takes that long. Two
+        calls per card per tick would stretch the main sampling tick, and the main loop's samples are what the
+        throttle seconds and the energy integral are built from. On a thread of its own the main loop keeps its
+        cadence; the cost is two short NVML calls per card per second, which wait on the driver rather than on
+        the CPU. A card or driver that refuses the first query (no counter, a virtual GPU) is not asked again,
+        and its series stays empty, which the report says as N/A.
+        """
+        refused, started = set(), time.time()
+        first_tick = True
+        while self.running or first_tick:
+            first_tick = False
+            tick = time.time()
+            for gid in gpu_ids:
+                if gid in refused or gid not in self.pcie_io:
+                    continue
+                try:
+                    handle = pynvml.nvmlDeviceGetHandleByIndex(gid)
+                    tx = pynvml.nvmlDeviceGetPcieThroughput(
+                        handle, getattr(pynvml, "NVML_PCIE_UTIL_TX_BYTES", NVML_PCIE_UTIL_TX_BYTES))
+                    rx = pynvml.nvmlDeviceGetPcieThroughput(
+                        handle, getattr(pynvml, "NVML_PCIE_UTIL_RX_BYTES", NVML_PCIE_UTIL_RX_BYTES))
+                except Exception:
+                    if not self.pcie_io[gid]['tx']:
+                        refused.add(gid)
+                    continue
+                io = self.pcie_io[gid]
+                # NVML reports kilobytes per second; the report says MB/s (decimal, as the card's own
+                # specifications do).
+                io['tx'].append(tx / 1000.0)
+                io['rx'].append(rx / 1000.0)
+                io['elapsed'].append(round(time.time() - started, 2))
+            if len(refused) == len(gpu_ids):
+                return
+            time.sleep(max(0.0, 1.0 - (time.time() - tick)))
 
     def _prime_host(self):
         """Start psutil's CPU-load interval on the thread that will sample it.
@@ -607,6 +676,7 @@ class HardwareMonitor:
     def stop_collection(self, measurement_window_seconds=None):
         self.running = False
         if self.thread: self.thread.join()
+        if self.pcie_thread: self.pcie_thread.join(timeout=5)
         self._end_context()
         return self._aggregate(measurement_window_seconds)
 
@@ -969,6 +1039,24 @@ class HardwareMonitor:
                       else float(round(limit - max(hottest), 1)))
             others = getattr(self, "other_procs", {}).get(gid)
 
+            # How steady the graphics clock was, and how much of the run it spent within 5% of the clock the card
+            # is rated for. Both come from the clock samples the run already takes, and a clock of 0 is not a
+            # reading (min_clk skips it too). One sample says nothing about steadiness, so it is N/A and not a
+            # deviation of 0; a rated clock nobody could read leaves the share N/A and not a guess.
+            clocks = [float(v) for v in samples['clk_core'] if isinstance(v, (int, float)) and v > 0]
+            rated = (getattr(self, "rated_clocks", None) or {}).get(gid)
+            rated_known = isinstance(rated, (int, float)) and not isinstance(rated, bool) and rated > 0
+            near_rated = (float(round(100.0 * sum(1 for v in clocks if 100.0 * v >= 95.0 * rated) / len(clocks), 1))
+                          if clocks and rated_known else "N/A")
+
+            # PCIe throughput comes from its own thread, so its samples are windowed on their own timestamps.
+            io = (getattr(self, "pcie_io", None) or {}).get(gid) or {}
+            io_tx, io_rx, io_at = list(io.get('tx', [])), list(io.get('rx', [])), list(io.get('elapsed', []))
+            if measurement_window_seconds is not None and measurement_window_seconds > 0 and len(io_at) > 1:
+                cutoff = io_at[-1] - float(measurement_window_seconds)
+                io_tx = [v for v, t in zip(io_tx, io_at) if t >= cutoff]
+                io_rx = [v for v, t in zip(io_rx, io_at) if t >= cutoff]
+
             stats[gid] = {
                 "avg_temp": safe_mean(samples['temp_core']),
                 "max_temp": safe_max(samples['temp_core']),
@@ -1010,6 +1098,10 @@ class HardwareMonitor:
                 "start_clk": first('clk_core'),
                 "start_mem_clk": first('clk_mem'),
                 "other_gpu_processes": "N/A" if others is None else int(others),
+                "clock_stddev": float(round(np.std(clocks), 1)) if len(clocks) > 1 else "N/A",
+                "time_near_rated_pct": near_rated,
+                "pcie_tx_avg": safe_mean(io_tx),
+                "pcie_rx_avg": safe_mean(io_rx),
                 **host_stats,
             }
         return stats

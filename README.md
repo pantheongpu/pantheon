@@ -618,13 +618,34 @@ one-minute load average, so a run that shared the machine or the card is visible
 
 **What the card is rated for.** `gpu_static_info` carries, per card and read once at start-up:
 `max_graphics_clock_mhz`, `max_memory_clock_mhz`, `memory_bus_width_bits`, `pcie_max_gen`, `pcie_max_width`,
-`cuda_cores` (NVIDIA) or `compute_units` (AMD), `vbios_version`, `persistence_mode`, `compute_mode`, `mig_mode`
-(NVIDIA), `power_limit_default`, `power_limit_enforced`, `temp_slowdown_c`, `temp_shutdown_c` and `numa_node`.
+`cuda_cores` (NVIDIA) or `compute_units` (AMD), `vbios_version`, `persistence_mode`, `compute_mode`, `mig_mode`,
+`ecc_mode` (NVIDIA), `power_limit_default`, `power_limit_enforced`, `temp_slowdown_c`, `temp_shutdown_c` and
+`numa_node`. `ecc_mode` is `Enabled` or `Disabled` where the card has ECC and `N/A` where it has none (a GeForce)
+or where nothing was read, which includes every AMD card for now: a card that cannot do ECC did not turn it off.
 They are the denominators for a measured clock, link or temperature. For example, the peak memory bandwidth is
 `memory_bus_width_bits / 8 x max_memory_clock_mhz x 2` on NVIDIA (the factor is the memory's data rate, 16 for
 the GDDR6 on the Radeons here), and `pcie_max_*` against the `PCIe Gen` and `PCIe Width` of a run shows a
 downgraded link. NVIDIA is read from NVML with nvidia-smi as the fallback; AMD from one `amd-smi static` call,
 which also answers while a card sleeps, and sysfs.
+
+**What the run executed under.** Every report has an `environment` key with three fields: `virtualization`
+(`systemd-detect-virt --vm`: the hypervisor's name, such as `kvm`, `amazon` or `microsoft`; `none` on bare metal;
+`vm` when only the CPU's `hypervisor` flag says there is one; `N/A` when nothing could tell), `container`
+(`systemd-detect-virt --container`, then the runtime's marker file: `docker`, `podman`, `none` or `N/A`) and
+`mps_running` (whether an `nvidia-cuda-mps` process was running; inside a container only that container's
+processes are visible). A card behind a hypervisor or a virtual GPU is not the same measurement as a bare-metal
+one, so rows from the two should not be compared without knowing which they are. Nothing in `environment` names
+the host.
+
+Each workload row also has four fields taken from what the monitor already samples. `Clock Stability (MHz)` is
+the standard deviation of the graphics-clock samples and `Time Near Rated Clock (%)` the share of them at or
+above 95% of `max_graphics_clock_mhz`; a clock of 0 is not a reading, one sample has no spread (`N/A`), and a
+card whose rated clock could not be read has `N/A` for the share. `PCIe Tx Avg (MB/s)` and `PCIe Rx Avg (MB/s)`
+are the mean host-to-GPU and GPU-to-host traffic NVML counted (NVIDIA through NVML only; `N/A` on AMD, on the
+nvidia-smi fallback and on a virtual GPU, which does not expose the counter). NVML counts bytes over a 20 ms
+window per query, so Pantheon reads it once a second on a thread of its own and the main sampling tick keeps its
+cadence. NVML reports kilobytes per second; the row divides by 1000. The idle baseline needs no field of its own:
+`Start Power (W)`, `Start Clock (MHz)` and `Start Temp (C)` are the reading taken before the workload launched.
 
 ## Host CPU
 
