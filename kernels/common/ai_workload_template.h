@@ -106,7 +106,7 @@ __global__ void ai_initialize(uint4* data, size_t count, int inject_error) {
 // clock- or scheduler-dependent is not.
 __global__ void ai_workload_kernel(const uint4* data, size_t count, unsigned int* sink, int loops,
                                    PantheonAlu alu, unsigned int* alu_rec, int alu_rot) {
-    // alu_rot (--cross_sm_verify) shifts which physical block computes which
+    // alu_rot (cross-SM verify, on by default; --no_cross_sm_verify) shifts which physical block computes which
     // logical block, so the reference pass runs each piece of work on another SM.
     size_t tid = ((blockIdx.x + (unsigned int)alu_rot) % gridDim.x) * (size_t)blockDim.x + threadIdx.x;
     bool alu_unit = pantheon_alu_on_unit(alu, PANTHEON_ALU_FP32);
@@ -365,7 +365,7 @@ int main(int argc, char* argv[]) {
     normalize_kernel_launch_config(block_size, grid_size, kernel_loops, warmup_iters, sync_mode); CHECK(hipSetDevice(gpu_id)); hipDeviceProp_t prop; CHECK(hipGetDeviceProperties(&prop, gpu_id));
     int blocks = grid_size ? grid_size : prop.multiProcessorCount * ((prop.maxThreadsPerMultiProcessor / block_size) ? (prop.maxThreadsPerMultiProcessor / block_size) : 8);
     PantheonAluHost alu; if (!pantheon_alu_from_argv(argc, argv, &alu)) return 2;
-    int cross_sm = pantheon_has_flag(argc, argv, "--cross_sm_verify") ? 1 : 0;
+    int cross_sm = pantheon_check_on(argc, argv, "cross_sm_verify") ? 1 : 0;
     int alu_rot = cross_sm ? blocks / 2 + 1 : 0;
     if (cross_sm) std::cout << "[PANTHEON] Cross-SM verify: reference pass shifted by " << alu_rot << " blocks" << std::endl;
     size_t alu_n = static_cast<size_t>(blocks) * block_size;

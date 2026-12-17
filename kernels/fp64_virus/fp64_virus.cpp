@@ -133,8 +133,8 @@ int main(int argc, char* argv[]) {
     normalize_kernel_launch_config(block_size, grid_size, kernel_loops, warmup_iters, sync_mode);
     PantheonAluHost alu;
     if (!pantheon_alu_from_argv(argc, argv, &alu)) return 2;
-    int sweep = pantheon_has_flag(argc, argv, "--value_sweep") ? 1 : 0;
-    if (sweep) std::cout << "[PANTHEON] Value sweep: thread groups scaled by 2^" << PANTHEON_SWEEP_LO << " .. 2^" << (PANTHEON_SWEEP_LO + PANTHEON_SWEEP_SPAN - 1) << std::endl;
+    int sweep = pantheon_check_on(argc, argv, "value_sweep") ? 1 : 0;
+    if (sweep) std::cout << "[PANTHEON] Value sweep check: after the timed loop, one launch with thread groups scaled by 2^" << PANTHEON_SWEEP_LO << " .. 2^" << (PANTHEON_SWEEP_LO + PANTHEON_SWEEP_SPAN - 1) << std::endl;
 
     // --- 1. SET SYNC MODE ---
 #if defined(__HIP_PLATFORM_AMD__) || defined(__HIP__) || defined(__HIP_PLATFORM_HCC__)
@@ -194,7 +194,7 @@ int main(int argc, char* argv[]) {
     if (warmup_iters > 0) {
         std::cout << "[PANTHEON] Running " << warmup_iters << " warmup iterations..." << std::endl;
         for(int i = 0; i < warmup_iters; i++) {
-            LAUNCH_KERNEL(fp64_virus_kernel, num_blocks, block_size, kernel_loops, d_sink, inject_error, alu.spec, d_alu_rec, sweep);
+            LAUNCH_KERNEL(fp64_virus_kernel, num_blocks, block_size, kernel_loops, d_sink, inject_error, alu.spec, d_alu_rec, 0);
         }
         CHECK(hipDeviceSynchronize());
     }
@@ -205,7 +205,7 @@ int main(int argc, char* argv[]) {
     
     // --- 5. ACTIVE LOOP ---
     while(true) {
-        LAUNCH_KERNEL(fp64_virus_kernel, num_blocks, block_size, kernel_loops, d_sink, inject_error, alu.spec, d_alu_rec, sweep);
+        LAUNCH_KERNEL(fp64_virus_kernel, num_blocks, block_size, kernel_loops, d_sink, inject_error, alu.spec, d_alu_rec, 0);
         CHECK(hipDeviceSynchronize());
         
         // 4 instructions * 2 (FMA is 2 ops) = 8 ops per inner loop. 
@@ -244,12 +244,29 @@ int main(int argc, char* argv[]) {
         }
         
         int verify_blocks = (total_threads + 255) / 256;
-        LAUNCH_KERNEL(verify_fp64_kernel, verify_blocks, 256, d_sink, total_threads, expected_val_bits, d_err_count, sweep);
+        LAUNCH_KERNEL(verify_fp64_kernel, verify_blocks, 256, d_sink, total_threads, expected_val_bits, d_err_count, 0);
         CHECK(hipDeviceSynchronize());
 
         // Check for errors
         unsigned int h_err_count = 0;
         CHECK(hipMemcpy(&h_err_count, d_err_count, sizeof(unsigned int), hipMemcpyDeviceToHost));
+        if (sweep) {
+            // Value sweep: one more launch with each warp's operands scaled by
+            // 2^k (exact, so thread 0 still checks every thread). The timed loop
+            // above keeps the released operands, so throughput and power are
+            // those of the released workload; this launch adds the operand range.
+            LAUNCH_KERNEL(fp64_virus_kernel, num_blocks, block_size, kernel_loops, d_sink, inject_error, alu.spec, d_alu_rec, 1);
+            CHECK(hipDeviceSynchronize());
+            CHECK(hipMemcpy(&expected_val_f, d_sink, sizeof(double), hipMemcpyDeviceToHost));
+            expected_val_bits = pantheon_bit_cast<unsigned long long>(expected_val_f);
+            CHECK(hipMemset(d_err_count, 0, sizeof(unsigned int)));
+            LAUNCH_KERNEL(verify_fp64_kernel, verify_blocks, 256, d_sink, total_threads, expected_val_bits, d_err_count, 1);
+            CHECK(hipDeviceSynchronize());
+            unsigned int sweep_errs = 0;
+            CHECK(hipMemcpy(&sweep_errs, d_err_count, sizeof(unsigned int), hipMemcpyDeviceToHost));
+            std::cout << "[PANTHEON] Value sweep check: " << sweep_errs << " errors" << std::endl;
+            h_err_count += sweep_errs;
+        }
         CHECK(hipFree(d_err_count));
         if (alu.enabled) { std::vector<unsigned int> alu_r(total_threads); CHECK(hipMemcpy(alu_r.data(), d_alu_rec, total_threads * sizeof(unsigned int), hipMemcpyDeviceToHost)); pantheon_alu_write(alu, "fp64_virus", sweep, 0, alu_r, nullptr); }
 

@@ -320,11 +320,14 @@ int main(int argc, char* argv[]) {
     float* d_sink; 
     CHECK(hipMalloc(&d_sink, total_threads * sizeof(float)));
     PantheonAluHost alu; if (!pantheon_alu_from_argv(argc, argv, &alu)) return 2;
-    int cross_sm = pantheon_has_flag(argc, argv, "--cross_sm_verify") ? 1 : 0;
-    int full_check = pantheon_has_flag(argc, argv, "--full_check") ? 1 : 0;
-    if (full_check) std::cout << "[PANTHEON] Full check: every accumulator element is folded into the checked value" << std::endl;
+    // Both checks are on by default (--no_cross_sm_verify, --no_full_check turn
+    // them off). They apply to the portable WMMA path; the vendor GEMM path is
+    // checked against one reference matmul and is not affected.
+    int cross_sm = pantheon_check_on(argc, argv, "cross_sm_verify") ? 1 : 0;
+    int full_check = pantheon_check_on(argc, argv, "full_check") ? 1 : 0;
+    if (full_check && !use_gemm) std::cout << "[PANTHEON] Full check: every accumulator element is folded into the checked value" << std::endl;
     int alu_rot = cross_sm ? num_blocks / 2 + 1 : 0;
-    if (cross_sm) std::cout << "[PANTHEON] Cross-SM verify: golden pass shifted by " << alu_rot << " blocks" << std::endl;
+    if (cross_sm && !use_gemm) std::cout << "[PANTHEON] Cross-SM verify: golden pass shifted by " << alu_rot << " blocks" << std::endl;
     unsigned int* d_alu_rec = nullptr; unsigned int* d_alu_ref = nullptr;
     if (alu.enabled) { CHECK(hipMalloc(&d_alu_rec, total_threads * sizeof(unsigned int))); CHECK(hipMalloc(&d_alu_ref, total_threads * sizeof(unsigned int))); }
 
