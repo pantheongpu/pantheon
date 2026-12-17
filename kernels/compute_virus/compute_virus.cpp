@@ -1,5 +1,6 @@
 #include "../common/common.h"
 #include "../common/toggle_chaos.h"
+#include "../common/alu_inject.h"
 
 // Independent FMA chains per thread. Two coupled FMAs per iteration left the
 // pipe waiting on its own latency; eight chains keep it issuing.
@@ -11,12 +12,16 @@
 
 // --- VOLTAGE VIRUS KERNEL (Stabilized Bit-Toggle) ---
 __global__ 
-void voltage_droop_kernel(int iters, float* sink, int inject_error) {
+void voltage_droop_kernel(int iters, float* sink, int inject_error, PantheonAlu alu, unsigned int* alu_rec, int sweep) {
     size_t tid = blockIdx.x * blockDim.x + threadIdx.x;
+    bool alu_unit = pantheon_alu_on_unit(alu, PANTHEON_ALU_FP32);
+    unsigned int alu_hits = 0;
+    int sweep_k = sweep ? pantheon_sweep_exp(tid) : 0;
+    float sweep_s = ldexpf(1.0f, sweep_k), sweep_inv = ldexpf(1.0f, -sweep_k);
     
     float x[VOLTAGE_ILP];
     #pragma unroll
-    for (int k = 0; k < VOLTAGE_ILP; ++k) x[k] = PANTHEON_CHAOS_SEED(k);
+    for (int k = 0; k < VOLTAGE_ILP; ++k) x[k] = PANTHEON_CHAOS_SEED(k) * sweep_s;
 
     // No clamp and no polarity shock: the map is closed by construction, so
     // there is nothing to rescue, and a reset path is a path that can heal a
@@ -24,11 +29,16 @@ void voltage_droop_kernel(int iters, float* sink, int inject_error) {
     for(int i = 0; i < iters; ++i) {
         #pragma unroll
         for (int k = 0; k < VOLTAGE_ILP; ++k) {
+            float alu_in = x[k];
+            if (sweep) x[k] = fmaf(alu_in, alu_in * sweep_inv, PANTHEON_CHAOS_CONST(k) * sweep_s);
+            else {
         #ifdef __HIP_PLATFORM_AMD__
             x[k] = __builtin_fmaf(x[k], x[k], PANTHEON_CHAOS_CONST(k));
         #else
             x[k] = fmaf(x[k], x[k], PANTHEON_CHAOS_CONST(k));
         #endif
+            }
+            if (alu_unit) x[k] = pantheon_alu_f32(alu, alu_in, x[k], &alu_hits);
         }
     }
 
@@ -48,12 +58,14 @@ void voltage_droop_kernel(int iters, float* sink, int inject_error) {
     }
     
     sink[tid] = final_val;
+    if (alu_rec) alu_rec[tid] = pantheon_alu_record(alu_hits);
 }
 
 // --- VERIFICATION KERNEL (Bitwise Integer Comparison) ---
-__global__ void verify_compute_kernel(float* data, size_t n, unsigned int expected_bits, unsigned int* err_count) {
+__global__ void verify_compute_kernel(float* data, size_t n, unsigned int expected_bits, unsigned int* err_count, int sweep) {
     size_t tid = blockIdx.x * blockDim.x + threadIdx.x;
     if (tid < n) {
+        if (sweep) expected_bits = pantheon_bit_cast<unsigned int>(ldexpf(pantheon_bit_cast<float>(expected_bits), pantheon_sweep_exp(tid)));
         // Compare bits directly using standard C++ pointer casting to support MOCK builds
         unsigned int actual_bits = pantheon_bit_cast<unsigned int>(data[tid]);
         
@@ -106,6 +118,10 @@ int main(int argc, char* argv[]) {
     }
 
     normalize_kernel_launch_config(block_size, grid_size, kernel_loops, warmup_iters, sync_mode);
+    PantheonAluHost alu;
+    if (!pantheon_alu_from_argv(argc, argv, &alu)) return 2;
+    int sweep = pantheon_has_flag(argc, argv, "--value_sweep") ? 1 : 0;
+    if (sweep) std::cout << "[PANTHEON] Value sweep: thread groups scaled by 2^" << PANTHEON_SWEEP_LO << " .. 2^" << (PANTHEON_SWEEP_LO + PANTHEON_SWEEP_SPAN - 1) << std::endl;
 
     // --- 1. SET SYNC MODE ---
 #if defined(__HIP_PLATFORM_AMD__) || defined(__HIP__) || defined(__HIP_PLATFORM_HCC__)
@@ -139,6 +155,8 @@ int main(int argc, char* argv[]) {
     size_t alloc_size = total_threads * sizeof(float);
     
     float* d_sink; CHECK(hipMalloc(&d_sink, alloc_size));
+    unsigned int* d_alu_rec = nullptr;
+    if (alu.enabled) CHECK(hipMalloc(&d_alu_rec, total_threads * sizeof(unsigned int)));
     
     // --- 3. SET MEMORY INIT PATTERN ---
     if (init_pattern == 1) {
@@ -163,7 +181,7 @@ int main(int argc, char* argv[]) {
     if (warmup_iters > 0) {
         std::cout << "[PANTHEON] Running " << warmup_iters << " warmup iterations..." << std::endl;
         for(int i = 0; i < warmup_iters; i++) {
-            LAUNCH_KERNEL(voltage_droop_kernel, num_blocks, block_size, kernel_loops, d_sink, inject_error);
+            LAUNCH_KERNEL(voltage_droop_kernel, num_blocks, block_size, kernel_loops, d_sink, inject_error, alu.spec, d_alu_rec, sweep);
         }
         CHECK(hipDeviceSynchronize());
     }
@@ -174,7 +192,7 @@ int main(int argc, char* argv[]) {
 
     // --- 5. ACTIVE LOOP ---
     while(true) {
-        LAUNCH_KERNEL(voltage_droop_kernel, num_blocks, block_size, kernel_loops, d_sink, inject_error);
+        LAUNCH_KERNEL(voltage_droop_kernel, num_blocks, block_size, kernel_loops, d_sink, inject_error, alu.spec, d_alu_rec, sweep);
         CHECK(hipDeviceSynchronize());
         
         // 4 operations per FMA loop iteration
@@ -201,13 +219,14 @@ int main(int argc, char* argv[]) {
         CHECK(hipMemset(d_err_count, 0, sizeof(unsigned int)));
 
         int verify_blocks = (total_threads + 255) / 256;
-        LAUNCH_KERNEL(verify_compute_kernel, verify_blocks, 256, d_sink, total_threads, expected_val_bits, d_err_count);
+        LAUNCH_KERNEL(verify_compute_kernel, verify_blocks, 256, d_sink, total_threads, expected_val_bits, d_err_count, sweep);
         CHECK(hipDeviceSynchronize());
 
         // Check for errors
         unsigned int h_err_count = 0;
         CHECK(hipMemcpy(&h_err_count, d_err_count, sizeof(unsigned int), hipMemcpyDeviceToHost));
         CHECK(hipFree(d_err_count));
+        if (alu.enabled) { std::vector<unsigned int> alu_r(total_threads); CHECK(hipMemcpy(alu_r.data(), d_alu_rec, total_threads * sizeof(unsigned int), hipMemcpyDeviceToHost)); pantheon_alu_write(alu, "compute_virus", sweep, 0, alu_r, nullptr); }
 
         // Say so on success too. Silence is indistinguishable from a
         // verification that never ran, which is how a self-test that
