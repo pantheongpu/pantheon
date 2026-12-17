@@ -1,5 +1,6 @@
 #include "../common/common.h"
 #include "../common/fault_log.h"
+#include "../common/fault_inject.h"
 #include <chrono>
 #include <iostream>
 #include <string>
@@ -37,7 +38,7 @@ __device__ __forceinline__ bool march_differs(const uint4& v, unsigned int expec
 }
 
 __global__ void march_c_minus(uint4* data, size_t n, unsigned int* err_count,
-                              PantheonFaultLog fault_log, int inject_error) {
+                              PantheonFaultLog fault_log, int inject_error, PantheonInject inject) {
     size_t tid = blockIdx.x * blockDim.x + threadIdx.x;
     size_t threads = (size_t)blockDim.x * gridDim.x;
     if (threads == 0) return;
@@ -67,7 +68,7 @@ __global__ void march_c_minus(uint4* data, size_t n, unsigned int* err_count,
 
     // 2. ^(r0, w1)
     for (size_t i = begin; i < end; ++i) {
-        uint4 v = load_nt(&data[i]);
+        uint4 v = pantheon_inject_load(inject, data, n, i, load_nt(&data[i]));
         if (march_differs(v, ZERO)) {
             pantheon_fault_log_append(fault_log, (unsigned long long)i, ZERO, v.x);
             atomicAdd(err_count, 1u);
@@ -77,7 +78,7 @@ __global__ void march_c_minus(uint4* data, size_t n, unsigned int* err_count,
 
     // 3. ^(r1, w0)
     for (size_t i = begin; i < end; ++i) {
-        uint4 v = load_nt(&data[i]);
+        uint4 v = pantheon_inject_load(inject, data, n, i, load_nt(&data[i]));
         if (march_differs(v, ONES)) {
             pantheon_fault_log_append(fault_log, (unsigned long long)i, ONES, v.x);
             atomicAdd(err_count, 1u);
@@ -87,7 +88,7 @@ __global__ void march_c_minus(uint4* data, size_t n, unsigned int* err_count,
 
     // 4. v(r0, w1)  -- descending
     for (size_t i = end; i-- > begin; ) {
-        uint4 v = load_nt(&data[i]);
+        uint4 v = pantheon_inject_load(inject, data, n, i, load_nt(&data[i]));
         if (march_differs(v, ZERO)) {
             pantheon_fault_log_append(fault_log, (unsigned long long)i, ZERO, v.x);
             atomicAdd(err_count, 1u);
@@ -97,7 +98,7 @@ __global__ void march_c_minus(uint4* data, size_t n, unsigned int* err_count,
 
     // 5. v(r1, w0)  -- descending
     for (size_t i = end; i-- > begin; ) {
-        uint4 v = load_nt(&data[i]);
+        uint4 v = pantheon_inject_load(inject, data, n, i, load_nt(&data[i]));
         if (march_differs(v, ONES)) {
             pantheon_fault_log_append(fault_log, (unsigned long long)i, ONES, v.x);
             atomicAdd(err_count, 1u);
@@ -107,7 +108,7 @@ __global__ void march_c_minus(uint4* data, size_t n, unsigned int* err_count,
 
     // 6. |(r0)
     for (size_t i = begin; i < end; ++i) {
-        uint4 v = load_nt(&data[i]);
+        uint4 v = pantheon_inject_load(inject, data, n, i, load_nt(&data[i]));
         if (march_differs(v, ZERO)) {
             pantheon_fault_log_append(fault_log, (unsigned long long)i, ZERO, v.x);
             atomicAdd(err_count, 1u);
@@ -151,6 +152,13 @@ int main(int argc, char* argv[]) {
     }
 
     normalize_kernel_launch_config(block_size, grid_size, kernel_loops, warmup_iters, sync_mode);
+
+    PantheonInjectHost inject;
+    if (!pantheon_inject_from_argv(argc, argv, &inject)) return 1;
+    if (inject.enabled && !verify_mode) {
+        std::cerr << "[PANTHEON] --inject_spec requires --verify." << std::endl;
+        return 1;
+    }
     CHECK(hipSetDevice(gpu_id));
 
     size_t free_bytes, total_bytes;
@@ -205,10 +213,15 @@ int main(int argc, char* argv[]) {
     std::cout << "  -> Verify Mode:   " << (verify_mode ? "ON" : "OFF") << std::endl;
     if (inject_error) std::cout << "[PANTHEON] Warning: SDC Fault Injection is ACTIVE!" << std::endl;
 
+    pantheon_inject_begin(inject, "march_test", num_elements);
+    // A march rewrites every cell within one pass, so a retention fault is
+    // armed (or not) from the time since the run began.
+    PantheonInject inject_now = pantheon_inject_now(inject);
     auto start_time = std::chrono::high_resolution_clock::now();
     size_t passes = 0;
     do {
-        LAUNCH_KERNEL(march_c_minus, num_blocks, block_size, d_data, num_elements, d_err_count, fault_log, inject_error);
+        inject_now = pantheon_inject_now(inject);
+        LAUNCH_KERNEL(march_c_minus, num_blocks, block_size, d_data, num_elements, d_err_count, fault_log, inject_error, inject_now);
         CHECK(hipDeviceSynchronize());
         passes++;
     } while (std::chrono::duration_cast<std::chrono::seconds>(
@@ -224,6 +237,7 @@ int main(int argc, char* argv[]) {
 
     unsigned int h_err_count = 0;
     CHECK(hipMemcpy(&h_err_count, d_err_count, sizeof(unsigned int), hipMemcpyDeviceToHost));
+    pantheon_inject_report(inject, inject_now, h_err_count);
 
     if (!fault_map_path.empty()) {
         pantheon_fault_log_write(fault_log, fault_map_path.c_str(), "march_test", gpu_id, init_pattern);
