@@ -1059,9 +1059,13 @@ def linux_aer_events():
         return [], str(exc)
     if result.returncode:
         return [], (result.stderr or result.stdout).strip()
+    # ACPI "_OSC: platform does not support [... AER ...]" is the firmware
+    # declining to hand AER control to the OS at boot. It names AER but is not
+    # an error event, and older releases counted it as one on cloud hosts.
     events = [
         line.strip() for line in result.stdout.splitlines()
         if re.search(r"\b(AER|PCIe Bus Error|poison(?:ed)? TLP|NVRM: Xid)\b", line, flags=re.IGNORECASE)
+        and "_OSC:" not in line
     ]
     return events[-100:], ""
 
