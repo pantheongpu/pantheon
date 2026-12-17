@@ -1,5 +1,6 @@
 #include "../common/common.h"
 #include "../common/toggle_chaos.h"
+#include "../common/alu_inject.h"
 
 // Independent FP64 FMA chains per thread. FP64 FMA latency is no shorter
 // than FP32, so a single chain leaves the double-precision pipe idle most
@@ -14,13 +15,17 @@
 // Exposes the physical FP64 ALU limits of the GPU.
 // Consumer cards will severely bottleneck here compared to Datacenter accelerators.
 __global__ 
-void fp64_virus_kernel(int iters, double* sink, int inject_error) {
+void fp64_virus_kernel(int iters, double* sink, int inject_error, PantheonAlu alu, unsigned int* alu_rec, int sweep) {
     size_t tid = blockIdx.x * blockDim.x + threadIdx.x;
+    bool alu_unit = pantheon_alu_on_unit(alu, PANTHEON_ALU_FP64);
+    unsigned int alu_hits = 0;
+    int sweep_k = sweep ? pantheon_sweep_exp(tid) : 0;
+    double sweep_s = ldexp(1.0, sweep_k), sweep_inv = ldexp(1.0, -sweep_k);
     
     // Register-locked 64-bit floats
     double x[FP64_ILP];
     #pragma unroll
-    for (int k = 0; k < FP64_ILP; ++k) x[k] = PANTHEON_CHAOS_SEED_D(k);
+    for (int k = 0; k < FP64_ILP; ++k) x[k] = PANTHEON_CHAOS_SEED_D(k) * sweep_s;
 
     // No clamp: the map is closed, so there is nothing to rescue, and a reset
     // path is a path that can heal a real fault before verification sees it.
@@ -31,11 +36,16 @@ void fp64_virus_kernel(int iters, double* sink, int inject_error) {
             // Fused Multiply-Add (Double Precision)
             #pragma unroll
             for (int k = 0; k < FP64_ILP; ++k) {
+                double alu_in = x[k];
+                if (sweep) x[k] = fma(alu_in, alu_in * sweep_inv, PANTHEON_CHAOS_CONST_D(k) * sweep_s);
+                else {
             #if defined(__HIP_PLATFORM_AMD__) || defined(__HIP_PLATFORM_HCC__)
                 x[k] = __builtin_fma(x[k], x[k], PANTHEON_CHAOS_CONST_D(k));
             #else
                 x[k] = fma(x[k], x[k], PANTHEON_CHAOS_CONST_D(k));
             #endif
+                }
+                if (alu_unit) x[k] = pantheon_alu_f64(alu, alu_in, x[k], &alu_hits);
             }
         }
 
@@ -51,12 +61,14 @@ void fp64_virus_kernel(int iters, double* sink, int inject_error) {
     #pragma unroll
     for (int k = 0; k < FP64_ILP; ++k) acc += x[k];
     sink[tid] = acc;
+    if (alu_rec) alu_rec[tid] = pantheon_alu_record(alu_hits);
 }
 
 // --- VERIFICATION KERNEL (64-Bit Integer Comparison) ---
-__global__ void verify_fp64_kernel(double* data, size_t n, unsigned long long expected_bits, unsigned int* err_count) {
+__global__ void verify_fp64_kernel(double* data, size_t n, unsigned long long expected_bits, unsigned int* err_count, int sweep) {
     size_t tid = blockIdx.x * blockDim.x + threadIdx.x;
     if (tid < n) {
+        if (sweep) expected_bits = pantheon_bit_cast<unsigned long long>(ldexp(pantheon_bit_cast<double>(expected_bits), pantheon_sweep_exp(tid)));
         // Compare 64 bits directly using standard C++ pointer casting
         unsigned long long actual_bits = pantheon_bit_cast<unsigned long long>(data[tid]);
 
@@ -119,6 +131,10 @@ int main(int argc, char* argv[]) {
     }
 
     normalize_kernel_launch_config(block_size, grid_size, kernel_loops, warmup_iters, sync_mode);
+    PantheonAluHost alu;
+    if (!pantheon_alu_from_argv(argc, argv, &alu)) return 2;
+    int sweep = pantheon_has_flag(argc, argv, "--value_sweep") ? 1 : 0;
+    if (sweep) std::cout << "[PANTHEON] Value sweep: thread groups scaled by 2^" << PANTHEON_SWEEP_LO << " .. 2^" << (PANTHEON_SWEEP_LO + PANTHEON_SWEEP_SPAN - 1) << std::endl;
 
     // --- 1. SET SYNC MODE ---
 #if defined(__HIP_PLATFORM_AMD__) || defined(__HIP__) || defined(__HIP_PLATFORM_HCC__)
@@ -152,6 +168,8 @@ int main(int argc, char* argv[]) {
     size_t total_threads = (size_t)num_blocks * block_size;
     double* d_sink; 
     CHECK(hipMalloc(&d_sink, total_threads * sizeof(double)));
+    unsigned int* d_alu_rec = nullptr;
+    if (alu.enabled) CHECK(hipMalloc(&d_alu_rec, total_threads * sizeof(unsigned int)));
 
     // --- 3. SET MEMORY INIT PATTERN ---
     if (init_pattern == 1) {
@@ -176,7 +194,7 @@ int main(int argc, char* argv[]) {
     if (warmup_iters > 0) {
         std::cout << "[PANTHEON] Running " << warmup_iters << " warmup iterations..." << std::endl;
         for(int i = 0; i < warmup_iters; i++) {
-            LAUNCH_KERNEL(fp64_virus_kernel, num_blocks, block_size, kernel_loops, d_sink, inject_error);
+            LAUNCH_KERNEL(fp64_virus_kernel, num_blocks, block_size, kernel_loops, d_sink, inject_error, alu.spec, d_alu_rec, sweep);
         }
         CHECK(hipDeviceSynchronize());
     }
@@ -187,7 +205,7 @@ int main(int argc, char* argv[]) {
     
     // --- 5. ACTIVE LOOP ---
     while(true) {
-        LAUNCH_KERNEL(fp64_virus_kernel, num_blocks, block_size, kernel_loops, d_sink, inject_error);
+        LAUNCH_KERNEL(fp64_virus_kernel, num_blocks, block_size, kernel_loops, d_sink, inject_error, alu.spec, d_alu_rec, sweep);
         CHECK(hipDeviceSynchronize());
         
         // 4 instructions * 2 (FMA is 2 ops) = 8 ops per inner loop. 
@@ -226,13 +244,14 @@ int main(int argc, char* argv[]) {
         }
         
         int verify_blocks = (total_threads + 255) / 256;
-        LAUNCH_KERNEL(verify_fp64_kernel, verify_blocks, 256, d_sink, total_threads, expected_val_bits, d_err_count);
+        LAUNCH_KERNEL(verify_fp64_kernel, verify_blocks, 256, d_sink, total_threads, expected_val_bits, d_err_count, sweep);
         CHECK(hipDeviceSynchronize());
 
         // Check for errors
         unsigned int h_err_count = 0;
         CHECK(hipMemcpy(&h_err_count, d_err_count, sizeof(unsigned int), hipMemcpyDeviceToHost));
         CHECK(hipFree(d_err_count));
+        if (alu.enabled) { std::vector<unsigned int> alu_r(total_threads); CHECK(hipMemcpy(alu_r.data(), d_alu_rec, total_threads * sizeof(unsigned int), hipMemcpyDeviceToHost)); pantheon_alu_write(alu, "fp64_virus", sweep, 0, alu_r, nullptr); }
 
         // Say so on success too. Silence is indistinguishable from a
         // verification that never ran, which is how a self-test that

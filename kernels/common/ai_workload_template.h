@@ -2,6 +2,7 @@
 #define PANTHEON_AI_WORKLOAD_TEMPLATE_H
 
 #include "common.h"
+#include "alu_inject.h"
 #include <chrono>
 #include <iostream>
 #include <string>
@@ -103,8 +104,14 @@ __global__ void ai_initialize(uint4* data, size_t count, int inject_error) {
 // Every variant stays deterministic in tid: verification runs the kernel twice
 // and compares the sink, so data-dependent branching is fine but anything
 // clock- or scheduler-dependent is not.
-__global__ void ai_workload_kernel(const uint4* data, size_t count, unsigned int* sink, int loops) {
-    size_t tid = blockIdx.x * blockDim.x + threadIdx.x;
+__global__ void ai_workload_kernel(const uint4* data, size_t count, unsigned int* sink, int loops,
+                                   PantheonAlu alu, unsigned int* alu_rec, int alu_rot) {
+    // alu_rot (--cross_sm_verify) shifts which physical block computes which
+    // logical block, so the reference pass runs each piece of work on another SM.
+    size_t tid = ((blockIdx.x + (unsigned int)alu_rot) % gridDim.x) * (size_t)blockDim.x + threadIdx.x;
+    bool alu_unit = pantheon_alu_on_unit(alu, PANTHEON_ALU_FP32);
+    unsigned int alu_hits = 0;
+    (void)alu_unit;
     size_t window = count < 4096 ? count : 4096;
     unsigned int state = ai_hash(static_cast<unsigned int>(tid) + PANTHEON_AI_WORKLOAD_KIND);
     float acc = 0.125f + static_cast<float>(state & 63u) * 0.001f;
@@ -270,9 +277,9 @@ __global__ void ai_workload_kernel(const uint4* data, size_t count, unsigned int
             float m = acc * 0.9f, vv = acc * 0.999f;
             #pragma unroll 8
             for (int step = 0; step < 128; ++step) {
-                m = fmaf(m, 0.9f, g);
-                vv = fmaf(vv, 0.999f, g * g);
-                acc = fmaf(m, vv * 1.0e-3f, acc * 0.9999f);  // no sqrt: FP pipe, not SFU
+                { float alu_in = m; m = fmaf(m, 0.9f, g); if (alu_unit) m = pantheon_alu_f32(alu, alu_in, m, &alu_hits); }
+                { float alu_in = vv; vv = fmaf(vv, 0.999f, g * g); if (alu_unit) vv = pantheon_alu_f32(alu, alu_in, vv, &alu_hits); }
+                { float alu_in = m; acc = fmaf(m, vv * 1.0e-3f, acc * 0.9999f); if (alu_unit) acc = pantheon_alu_f32(alu, alu_in, acc, &alu_hits); }  // no sqrt: FP pipe, not SFU
             }
             state = ai_hash(mix ^ __float_as_uint(acc));
         }
@@ -328,6 +335,7 @@ __global__ void ai_workload_kernel(const uint4* data, size_t count, unsigned int
 #endif
 
     sink[tid] = state ^ __float_as_uint(acc);
+    if (alu_rec) alu_rec[tid] = pantheon_alu_record(alu_hits);
 }
 
 __global__ void ai_verify(const uint4* data, size_t count, unsigned int* errors) {
@@ -356,6 +364,13 @@ int main(int argc, char* argv[]) {
     for (int i = 1; i < argc; ++i) { std::string arg(argv[i]); if (arg == "--verify") verify_mode = true; else if (arg == "--inject_error") inject_error = 1; else if (arg == "--block_size" && i + 1 < argc) block_size = atoi(argv[++i]); else if (arg == "--grid_size" && i + 1 < argc) grid_size = atoi(argv[++i]); else if (arg == "--kernel_loops" && i + 1 < argc) kernel_loops = atoi(argv[++i]); else if (arg == "--warmup_iters" && i + 1 < argc) warmup_iters = atoi(argv[++i]); else if (arg == "--sync_mode" && i + 1 < argc) sync_mode = atoi(argv[++i]); }
     normalize_kernel_launch_config(block_size, grid_size, kernel_loops, warmup_iters, sync_mode); CHECK(hipSetDevice(gpu_id)); hipDeviceProp_t prop; CHECK(hipGetDeviceProperties(&prop, gpu_id));
     int blocks = grid_size ? grid_size : prop.multiProcessorCount * ((prop.maxThreadsPerMultiProcessor / block_size) ? (prop.maxThreadsPerMultiProcessor / block_size) : 8);
+    PantheonAluHost alu; if (!pantheon_alu_from_argv(argc, argv, &alu)) return 2;
+    int cross_sm = pantheon_has_flag(argc, argv, "--cross_sm_verify") ? 1 : 0;
+    int alu_rot = cross_sm ? blocks / 2 + 1 : 0;
+    if (cross_sm) std::cout << "[PANTHEON] Cross-SM verify: reference pass shifted by " << alu_rot << " blocks" << std::endl;
+    size_t alu_n = static_cast<size_t>(blocks) * block_size;
+    unsigned int* d_alu_rec = nullptr; unsigned int* d_alu_ref = nullptr;
+    if (alu.enabled) { CHECK(hipMalloc(&d_alu_rec, alu_n * sizeof(unsigned int))); CHECK(hipMalloc(&d_alu_ref, alu_n * sizeof(unsigned int))); }
     size_t free_bytes, total_bytes; CHECK(hipMemGetInfo(&free_bytes, &total_bytes)); mem_pct = mem_pct < 1 ? 1 : (mem_pct > 99 ? 99 : mem_pct);     size_t bytes = (free_bytes * static_cast<size_t>(mem_pct)) / 100; if (bytes < 4096) bytes = 4096; size_t count = bytes / sizeof(uint4);
     scale_warmup_for_large_alloc(warmup_iters, bytes);
     uint4* data = nullptr; unsigned int* sink = nullptr; unsigned int* expected = nullptr; size_t sink_count = static_cast<size_t>(blocks) * block_size; CHECK(hipMalloc(&data, count * sizeof(uint4))); CHECK(hipMalloc(&sink, sink_count * sizeof(unsigned int))); if (verify_mode) CHECK(hipMalloc(&expected, sink_count * sizeof(unsigned int)));
@@ -366,8 +381,8 @@ int main(int argc, char* argv[]) {
     if (verify_mode) CHECK(hipMemset(expected, 0, sink_count * sizeof(unsigned int)));
     int init_grid = init_launch_grid_size(prop, count, 256);
     std::cout << "[PANTHEON] GPU " << gpu_id << ": " << AI_NAME << std::endl; LAUNCH_KERNEL(ai_initialize, init_grid, 256, data, count, inject_error); CHECK(hipDeviceSynchronize());
-    for (int i = 0; i < warmup_iters; ++i) LAUNCH_KERNEL(ai_workload_kernel, blocks, block_size, data, count, sink, kernel_loops); CHECK(hipDeviceSynchronize());
-    auto start = std::chrono::high_resolution_clock::now(); size_t work = 0; do { LAUNCH_KERNEL(ai_workload_kernel, blocks, block_size, data, count, sink, kernel_loops); CHECK(hipDeviceSynchronize()); work += static_cast<size_t>(blocks) * block_size * kernel_loops; } while (std::chrono::duration_cast<std::chrono::seconds>(std::chrono::high_resolution_clock::now() - start).count() < duration);
+    for (int i = 0; i < warmup_iters; ++i) LAUNCH_KERNEL(ai_workload_kernel, blocks, block_size, data, count, sink, kernel_loops, alu.spec, (unsigned int*)nullptr, 0); CHECK(hipDeviceSynchronize());
+    auto start = std::chrono::high_resolution_clock::now(); size_t work = 0; do { LAUNCH_KERNEL(ai_workload_kernel, blocks, block_size, data, count, sink, kernel_loops, alu.spec, (unsigned int*)nullptr, 0); CHECK(hipDeviceSynchronize()); work += static_cast<size_t>(blocks) * block_size * kernel_loops; } while (std::chrono::duration_cast<std::chrono::seconds>(std::chrono::high_resolution_clock::now() - start).count() < duration);
     double seconds = std::chrono::duration<double>(std::chrono::high_resolution_clock::now() - start).count();
     // work counts thread-iterations, which is what this harness actually
     // measures. It is deliberately NOT labelled with a semantic unit: these
@@ -375,7 +390,8 @@ int main(int argc, char* argv[]) {
     // the same number wearing a different name, and a reader would reasonably
     // read 2e8 requests/s as an inference rate rather than a synthetic op rate.
     std::cout << "Throughput: " << work / seconds << " " << AI_UNIT << std::endl;
-    int exit_code = 0; if (verify_mode) { unsigned int* errors = nullptr, host_errors = 0; LAUNCH_KERNEL(ai_workload_kernel, blocks, block_size, data, count, expected, kernel_loops); LAUNCH_KERNEL(ai_workload_kernel, blocks, block_size, data, count, sink, kernel_loops); CHECK(hipMalloc(&errors, sizeof(unsigned int))); CHECK(hipMemset(errors, 0, sizeof(unsigned int))); int verify_grid = init_launch_grid_size(prop, count, 256); int verify_out_grid = init_launch_grid_size(prop, sink_count, 256); LAUNCH_KERNEL(ai_verify, verify_grid, 256, data, count, errors); LAUNCH_KERNEL(ai_verify_output, verify_out_grid, 256, sink, expected, sink_count, errors); CHECK(hipDeviceSynchronize()); CHECK(hipMemcpy(&host_errors, errors, sizeof(unsigned int), hipMemcpyDeviceToHost)); CHECK(hipFree(errors)); std::cout << "Verification: " << (host_errors ? "FAIL" : "PASS") << " (" << host_errors << " input/output errors)" << std::endl; exit_code = host_errors ? 1 : 0; }
+    int exit_code = 0; if (verify_mode) { unsigned int* errors = nullptr, host_errors = 0; LAUNCH_KERNEL(ai_workload_kernel, blocks, block_size, data, count, expected, kernel_loops, alu.spec, d_alu_ref, alu_rot); LAUNCH_KERNEL(ai_workload_kernel, blocks, block_size, data, count, sink, kernel_loops, alu.spec, d_alu_rec, 0); CHECK(hipMalloc(&errors, sizeof(unsigned int))); CHECK(hipMemset(errors, 0, sizeof(unsigned int))); int verify_grid = init_launch_grid_size(prop, count, 256); int verify_out_grid = init_launch_grid_size(prop, sink_count, 256); LAUNCH_KERNEL(ai_verify, verify_grid, 256, data, count, errors); LAUNCH_KERNEL(ai_verify_output, verify_out_grid, 256, sink, expected, sink_count, errors); CHECK(hipDeviceSynchronize()); CHECK(hipMemcpy(&host_errors, errors, sizeof(unsigned int), hipMemcpyDeviceToHost)); CHECK(hipFree(errors)); std::cout << "Verification: " << (host_errors ? "FAIL" : "PASS") << " (" << host_errors << " input/output errors)" << std::endl; exit_code = host_errors ? 1 : 0; }
+    if (alu.enabled && verify_mode) { std::vector<unsigned int> alu_r(alu_n), alu_f(alu_n); CHECK(hipMemcpy(alu_r.data(), d_alu_rec, alu_n * sizeof(unsigned int), hipMemcpyDeviceToHost)); CHECK(hipMemcpy(alu_f.data(), d_alu_ref, alu_n * sizeof(unsigned int), hipMemcpyDeviceToHost)); pantheon_alu_write(alu, ("ai_kind" + std::to_string(PANTHEON_AI_WORKLOAD_KIND)).c_str(), 0, cross_sm, alu_r, &alu_f); }
     if (expected) CHECK(hipFree(expected)); CHECK(hipFree(sink)); CHECK(hipFree(data)); return exit_code;
 }
 #endif

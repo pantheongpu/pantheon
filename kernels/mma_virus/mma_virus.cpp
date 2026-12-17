@@ -2,6 +2,7 @@
 #include "../common/fp16_shim.h"
 #include "../common/toggle_chaos.h"
 #include "../common/vendor_gemm.h"
+#include "../common/alu_inject.h"
 #include <chrono>
 #include <string>
 #include <iostream>
@@ -56,10 +57,13 @@ __device__ __forceinline__ void mma_fill_tiles(__half* tiles, int init_pattern) 
 // --- GOLDEN PASS KERNEL ---
 template <int NA>
 __device__ __forceinline__ void mma_run(int iters, int groups, int reuse, float* sink,
-                                        int inject_error, int init_pattern, bool inject) {
+                                        int inject_error, int init_pattern, bool inject,
+                                        PantheonAlu alu, unsigned int* alu_rec, int alu_rot, int full_check) {
     const int NB = 2;
     const int ACC = NA * NB;
-    size_t tid = blockIdx.x * blockDim.x + threadIdx.x;
+    size_t tid = ((blockIdx.x + (unsigned int)alu_rot) % gridDim.x) * (size_t)blockDim.x + threadIdx.x;
+    bool alu_unit = pantheon_alu_on_unit(alu, PANTHEON_ALU_MMA);
+    unsigned int alu_hits = 0;
 
     __shared__ __half tiles[MMA_TILES * MMA_TILE_ELEMS];
     mma_fill_tiles(tiles, init_pattern);
@@ -101,6 +105,11 @@ __device__ __forceinline__ void mma_run(int iters, int groups, int reuse, float*
                     #pragma unroll
                     for (int n = 0; n < NB; ++n) {
                         wmma::mma_sync(c[m * NB + n], a[m], b[n], c[m * NB + n]);
+                        if (alu_unit) {
+                            #pragma unroll
+                            for (int e = 0; e < c[m * NB + n].num_elements; ++e)
+                                c[m * NB + n].x[e] = pantheon_alu_f32(alu, c[m * NB + n].x[e], c[m * NB + n].x[e], &alu_hits);
+                        }
                     }
                 }
             }
@@ -119,37 +128,50 @@ __device__ __forceinline__ void mma_run(int iters, int groups, int reuse, float*
     float acc = 0.0f;
     #pragma unroll
     for (int k = 0; k < ACC; ++k) acc += c[k].x[0];
+    if (full_check) {
+        // --full_check: the line above keeps one of the elements each thread
+        // holds per accumulator fragment; fold all of them instead, so a wrong
+        // value anywhere in the matrix unit's output reaches the comparison.
+        unsigned int h = 0x811c9dc5u;
+        for (int k = 0; k < ACC; ++k)
+            for (int e = 0; e < c[k].num_elements; ++e)
+                h = (h ^ pantheon_bit_cast<unsigned int>(c[k].x[e])) * 16777619u;
+        acc = pantheon_bit_cast<float>(h);
+    }
     sink[tid] = acc;
+    if (alu_rec) alu_rec[tid] = pantheon_alu_record(alu_hits);
 }
 
 // The golden and stress passes are the same code with injection disabled, so
 // the two cannot compute different things by accident.
 template <int NA>
-__global__ void golden_mma_kernel(int iters, int groups, int reuse, float* golden_sink, int init_pattern) {
-    mma_run<NA>(iters, groups, reuse, golden_sink, 0, init_pattern, false);
+__global__ void golden_mma_kernel(int iters, int groups, int reuse, float* golden_sink, int init_pattern,
+                                  PantheonAlu alu, unsigned int* alu_rec, int alu_rot, int full_check) {
+    mma_run<NA>(iters, groups, reuse, golden_sink, 0, init_pattern, false, alu, alu_rec, alu_rot, full_check);
 }
 
 template <int NA>
-__global__ void mma_virus_kernel(int iters, int groups, int reuse, float* sink, int inject_error, int init_pattern) {
-    mma_run<NA>(iters, groups, reuse, sink, inject_error, init_pattern, true);
+__global__ void mma_virus_kernel(int iters, int groups, int reuse, float* sink, int inject_error, int init_pattern,
+                                 PantheonAlu alu, unsigned int* alu_rec, int alu_rot, int full_check) {
+    mma_run<NA>(iters, groups, reuse, sink, inject_error, init_pattern, true, alu, alu_rec, alu_rot, full_check);
 }
 
 // --mma_acc selects the instantiation, in one macro per pass so the golden,
 // warmup and stress launches cannot drift apart.
 #define MMA_LAUNCH_GOLDEN(blocks, bs, iters, sink, pat)                          \
     do {                                                                          \
-        if (mma_acc == 2)       LAUNCH_KERNEL(golden_mma_kernel<1>, blocks, bs, iters, mma_groups, mma_reuse, sink, pat); \
-        else if (mma_acc == 8)  LAUNCH_KERNEL(golden_mma_kernel<4>, blocks, bs, iters, mma_groups, mma_reuse, sink, pat); \
-        else if (mma_acc == 16) LAUNCH_KERNEL(golden_mma_kernel<8>, blocks, bs, iters, mma_groups, mma_reuse, sink, pat); \
-        else                    LAUNCH_KERNEL(golden_mma_kernel<2>, blocks, bs, iters, mma_groups, mma_reuse, sink, pat); \
+        if (mma_acc == 2)       LAUNCH_KERNEL(golden_mma_kernel<1>, blocks, bs, iters, mma_groups, mma_reuse, sink, pat, alu.spec, d_alu_ref, alu_rot, full_check); \
+        else if (mma_acc == 8)  LAUNCH_KERNEL(golden_mma_kernel<4>, blocks, bs, iters, mma_groups, mma_reuse, sink, pat, alu.spec, d_alu_ref, alu_rot, full_check); \
+        else if (mma_acc == 16) LAUNCH_KERNEL(golden_mma_kernel<8>, blocks, bs, iters, mma_groups, mma_reuse, sink, pat, alu.spec, d_alu_ref, alu_rot, full_check); \
+        else                    LAUNCH_KERNEL(golden_mma_kernel<2>, blocks, bs, iters, mma_groups, mma_reuse, sink, pat, alu.spec, d_alu_ref, alu_rot, full_check); \
     } while (0)
 
 #define MMA_LAUNCH_STRESS(blocks, bs, iters, sink, inj, pat)                     \
     do {                                                                          \
-        if (mma_acc == 2)       LAUNCH_KERNEL(mma_virus_kernel<1>, blocks, bs, iters, mma_groups, mma_reuse, sink, inj, pat); \
-        else if (mma_acc == 8)  LAUNCH_KERNEL(mma_virus_kernel<4>, blocks, bs, iters, mma_groups, mma_reuse, sink, inj, pat); \
-        else if (mma_acc == 16) LAUNCH_KERNEL(mma_virus_kernel<8>, blocks, bs, iters, mma_groups, mma_reuse, sink, inj, pat); \
-        else                    LAUNCH_KERNEL(mma_virus_kernel<2>, blocks, bs, iters, mma_groups, mma_reuse, sink, inj, pat); \
+        if (mma_acc == 2)       LAUNCH_KERNEL(mma_virus_kernel<1>, blocks, bs, iters, mma_groups, mma_reuse, sink, inj, pat, alu.spec, d_alu_rec, 0, full_check); \
+        else if (mma_acc == 8)  LAUNCH_KERNEL(mma_virus_kernel<4>, blocks, bs, iters, mma_groups, mma_reuse, sink, inj, pat, alu.spec, d_alu_rec, 0, full_check); \
+        else if (mma_acc == 16) LAUNCH_KERNEL(mma_virus_kernel<8>, blocks, bs, iters, mma_groups, mma_reuse, sink, inj, pat, alu.spec, d_alu_rec, 0, full_check); \
+        else                    LAUNCH_KERNEL(mma_virus_kernel<2>, blocks, bs, iters, mma_groups, mma_reuse, sink, inj, pat, alu.spec, d_alu_rec, 0, full_check); \
     } while (0)
 
 // --- VERIFICATION KERNEL ---
@@ -297,6 +319,14 @@ int main(int argc, char* argv[]) {
     size_t total_threads = (size_t)num_blocks * block_size;
     float* d_sink; 
     CHECK(hipMalloc(&d_sink, total_threads * sizeof(float)));
+    PantheonAluHost alu; if (!pantheon_alu_from_argv(argc, argv, &alu)) return 2;
+    int cross_sm = pantheon_has_flag(argc, argv, "--cross_sm_verify") ? 1 : 0;
+    int full_check = pantheon_has_flag(argc, argv, "--full_check") ? 1 : 0;
+    if (full_check) std::cout << "[PANTHEON] Full check: every accumulator element is folded into the checked value" << std::endl;
+    int alu_rot = cross_sm ? num_blocks / 2 + 1 : 0;
+    if (cross_sm) std::cout << "[PANTHEON] Cross-SM verify: golden pass shifted by " << alu_rot << " blocks" << std::endl;
+    unsigned int* d_alu_rec = nullptr; unsigned int* d_alu_ref = nullptr;
+    if (alu.enabled) { CHECK(hipMalloc(&d_alu_rec, total_threads * sizeof(unsigned int))); CHECK(hipMalloc(&d_alu_ref, total_threads * sizeof(unsigned int))); }
 
     // --- PRINT ARGUMENTS ---
     std::cout << "[PANTHEON] GPU " << gpu_id << ": Running MMA VIRUS (Physical Tensor Cores)..." << std::endl;
@@ -418,6 +448,7 @@ int main(int argc, char* argv[]) {
         CHECK(hipMemcpy(&h_err_count, d_err_count, sizeof(unsigned int), hipMemcpyDeviceToHost));
         
         CHECK(hipFree(d_err_count));
+        if (alu.enabled && !use_gemm) { std::vector<unsigned int> alu_r(total_threads), alu_f(total_threads); CHECK(hipMemcpy(alu_r.data(), d_alu_rec, total_threads * sizeof(unsigned int), hipMemcpyDeviceToHost)); CHECK(hipMemcpy(alu_f.data(), d_alu_ref, total_threads * sizeof(unsigned int), hipMemcpyDeviceToHost)); pantheon_alu_write(alu, "mma_virus", 0, cross_sm, alu_r, &alu_f); }
         CHECK(hipFree(d_golden_sink));
         if (d_golden_gemm) CHECK(hipFree(d_golden_gemm));
 
