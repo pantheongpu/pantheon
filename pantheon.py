@@ -1470,6 +1470,7 @@ def assess_gpu(rows, gpu_id, gpu_name, interconnect=None):
     mine = [r for r in rows if r.get("GPU ID") == gpu_id]
     faults, notes = [], []
     throttled, hot, hot_memory, incomplete = [], [], [], []
+    miscompared, aborted = [], []
     peer_copy_failed = []
     ras_serious, benign_ras = {}, []
     skipped = []
@@ -1483,10 +1484,26 @@ def assess_gpu(rows, gpu_id, gpu_name, interconnect=None):
         unit = row.get("Unit")
         failed = unit == "ERR" or str(row.get("Status") or "PASS").upper() == "FAIL"
         if failed:
-            if test in DIAGNOSTIC_TESTS:
-                faults.append(f"{test} failed: memory errors detected or the workload aborted, see its log")
-            elif test in PEER_COPY_TESTS:
+            kind = row.get("Failure Kind")
+            detail = str(row.get("Failure Detail") or "").split(" || ")[0]
+            if test in PEER_COPY_TESTS:
+                # Wrong data here cannot be pinned on one GPU: it may be the
+                # other end, the link or a switch.
                 peer_copy_failed.append(test)
+            elif kind == "miscompare":
+                # Verified wrong data, whichever workload saw it. Before the
+                # failure kind was stored this was FAULT only for six memory
+                # diagnostics and "did not complete" for everything else.
+                miscompared.append(test)
+                faults.append(f"{test} returned wrong data" + (f": {detail}" if detail else ""))
+            elif kind in ("abort", "invalid"):
+                # It did not finish. That is a reason to look, not evidence of
+                # a defect: out of memory and a killed process end up here.
+                aborted.append(test)
+                incomplete.append(f"{test} ({kind}, exit {row.get('Exit Code')})")
+            elif test in DIAGNOSTIC_TESTS:
+                # A row written before the failure kind was stored.
+                faults.append(f"{test} failed: memory errors detected or the workload aborted, see its log")
             else:
                 incomplete.append(test)
             continue
@@ -1613,6 +1630,8 @@ def assess_gpu(rows, gpu_id, gpu_name, interconnect=None):
             "hot_memory": [{"test": t, "temp_c": c} for t, c in hot_memory],
             "correctable_errors": ras_serious,
             "incomplete": incomplete,
+            "miscompare": miscompared,
+            "aborted": aborted,
             "skipped": skipped,
             "interconnect": interconnect,
         },
@@ -3283,7 +3302,7 @@ def shell_join(cmd):
     return " ".join(shlex.quote(str(part)) for part in cmd)
 
 
-def run_test(test_name, gpu_ids, duration, mem_pct, platform, run_dir, profile=False, verify=False, inject_error=False, ras_before=None):
+def run_test(test_name, gpu_ids, duration, mem_pct, platform, run_dir, profile=False, verify=False, inject_error=False, ras_before=None, inject_spec=None):
     global ACTIVE_PROCS
     config = TEST_REGISTRY[test_name]
     binary = os.path.join(BUILD_DIR, config["bin"])
@@ -3301,6 +3320,11 @@ def run_test(test_name, gpu_ids, duration, mem_pct, platform, run_dir, profile=F
         if inject_error:
             workload_cmd.append("--inject_error")
             cmd.append("--inject_error")
+        if inject_spec:
+            # A software fault model with a recorded ground truth. Workloads
+            # without the model ignore the flag, as they ignore any other.
+            workload_cmd.extend(["--inject_spec", inject_spec])
+            cmd.extend(["--inject_spec", inject_spec])
 
         profiler = None
         profile_tools = {}
@@ -3664,6 +3688,56 @@ def find_skip_reason(out, err=""):
             if "Skipping" in line and ("[PANTHEON]" in line or line.startswith("->")):
                 return line
     return None
+
+
+FAILURE_DETAIL_CHARS = 600
+
+
+def classify_failure(out, err, returncode):
+    """Why a failed workload failed, for the report row.
+
+    A row used to keep only ``Unit: ERR`` and ``Status: FAIL``, so a report
+    could not say whether the workload read wrong data or never finished, and
+    a failure could not be explained once the run directory was gone. Three
+    kinds are told apart:
+
+    * ``miscompare``: the workload's own check found wrong data (an
+      ``[SDC FAULT]`` line or ``Verification: FAIL``). This is the finding the
+      suite exists for.
+    * ``abort``: a non-zero exit or a signal with no mismatch reported: out of
+      memory, an illegal access, a driver error, a kill.
+    * ``invalid``: the process exited 0 but its result cannot be used (zero or
+      non-finite throughput).
+
+    The detail is the evidence, shortened and with host paths removed.
+    """
+    lines = [line.strip() for line in (out or "").splitlines() if line.strip()]
+    mismatches = [line for line in lines if "[SDC FAULT]" in line]
+    failed_checks = [
+        line for line in lines
+        if line.startswith("Verification:")
+        and line.split("Verification:", 1)[1].strip().upper().startswith("FAIL")
+    ]
+    if mismatches or failed_checks:
+        kind = "miscompare"
+        evidence = mismatches[:3] + failed_checks[:1]
+    elif returncode not in (0, None):
+        kind = "abort"
+        err_lines = [line.strip() for line in (err or "").splitlines() if line.strip()]
+        evidence = err_lines[-3:] or lines[-3:]
+    else:
+        kind = "invalid" if returncode == 0 else "abort"
+        evidence = [line for line in lines if "Throughput:" in line][-1:] or lines[-2:]
+    exit_code = returncode if returncode is not None else "launch"
+    if isinstance(returncode, int) and returncode < 0:
+        try:
+            exit_code = f"signal {signal.Signals(-returncode).name}"
+        except ValueError:
+            exit_code = f"signal {-returncode}"
+    detail = redact_host_paths(" || ".join(evidence))
+    if len(detail) > FAILURE_DETAIL_CHARS:
+        detail = detail[:FAILURE_DETAIL_CHARS - 3] + "..."
+    return {"Failure Kind": kind, "Exit Code": exit_code, "Failure Detail": detail}
 
 
 def parse_kernel_output(out, err, returncode, test_name=None):
@@ -4345,7 +4419,7 @@ def run_profile_telemetry_pass(test_name, proc_infos, gpu_ids, duration, monitor
     return stats, outputs, errors
 
 
-def execute_test(test_name, gpu_ids, duration, mem_pct, platform, run_dir, monitor, profile=False, verify=False, inject_error=False):
+def execute_test(test_name, gpu_ids, duration, mem_pct, platform, run_dir, monitor, profile=False, verify=False, inject_error=False, inject_spec=None):
     """Run one workload on the selected GPUs."""
     global ACTIVE_PROCS
     ACTIVE_PROCS = []
@@ -4372,7 +4446,7 @@ def execute_test(test_name, gpu_ids, duration, mem_pct, platform, run_dir, monit
     try:
         procs.extend(run_test(
             test_name, gpu_ids, duration, mem_pct, platform, run_dir,
-            profile, verify, inject_error, ras_before_by_gpu,
+            profile, verify, inject_error, ras_before_by_gpu, inject_spec,
         ))
 
         # Nsight Compute legitimately replays a workload once per counter group.
@@ -4407,6 +4481,7 @@ def execute_test(test_name, gpu_ids, duration, mem_pct, platform, run_dir, monit
                     tprint(f"[ERROR] {detail}")
 
     trial_status_by_gpu = {gpu: "PASS" for gpu in gpu_ids}
+    failure_by_gpu = {}
     reported_system_events = set()
     skip_reasons = {}
     parsed = []
@@ -4440,7 +4515,9 @@ def execute_test(test_name, gpu_ids, duration, mem_pct, platform, run_dir, monit
             run_had_errors = True
             trial_status_by_gpu[gpu] = "FAIL"
             exit_code = p.returncode if p is not None else "launch"
-            tprint(f"[ERROR] GPU {gpu} Test Failed ({test_name}, code {exit_code}):")
+            failure_by_gpu[gpu] = classify_failure(
+                out, err, returncode if telemetry_sample is not None else (p.returncode if p is not None else None))
+            tprint(f"[ERROR] GPU {gpu} Test Failed ({test_name}, code {exit_code}, {failure_by_gpu[gpu]['Failure Kind']}):")
         for line in pantheon_lines:
             if line:
                 tprint(line)
@@ -4554,6 +4631,12 @@ def execute_test(test_name, gpu_ids, duration, mem_pct, platform, run_dir, monit
         )
         if trial_status_by_gpu[gpu] == "SKIP":
             row["Skip Reason"] = skip_reasons.get(gpu, "workload skipped itself")
+        if trial_status_by_gpu[gpu] == "FAIL":
+            # Kept in the row, so the report still explains the failure after
+            # the run directory is gone.
+            row.update(failure_by_gpu.get(gpu) or {
+                "Failure Kind": "abort", "Exit Code": "N/A",
+                "Failure Detail": "the profiler or trace step failed; the workload itself reported no error"})
         launch_errors = [item["launch_error"] for item in gpu_proc_infos if item.get("launch_error")]
         if launch_errors:
             row["Failure Stage"] = "launch"
@@ -4641,6 +4724,11 @@ def build_arg_parser():
         help="Skip validation after each workload",
     )
     parser.add_argument("--inject_error", action="store_true", help="Inject a hardware fault to test SDC verification")
+    parser.add_argument(
+        "--inject_spec", type=str, default=None, metavar="SPEC",
+        help="Software fault model for evaluating detection, e.g. class=stuck0,index=4096,bit=7 "
+             "(see kernels/common/fault_inject.h). Only workloads that carry the model apply it.",
+    )
     parser.add_argument("--platform", choices=["auto", "cuda", "hip", "mock"], default="auto", help="Compiler backend override")
     parser.add_argument(
         "--build-only", action="store_true",
@@ -4664,6 +4752,9 @@ def main():
 
     if args.inject_error and not args.verify:
         print("[ERROR] --inject_error requires --verify")
+        sys.exit(1)
+    if args.inject_spec and not args.verify:
+        print("[ERROR] --inject_spec requires --verify")
         sys.exit(1)
 
     try:
@@ -4813,6 +4904,7 @@ def main():
                 rows, had_errors = execute_test(
                     test, gpu_batch, args.duration, args.mem, platform, run_dir,
                     monitor, args.profile, args.verify, args.inject_error,
+                    args.inject_spec,
                 )
             except KeyboardInterrupt:
                 # 130, SIGINT's code. Exit 0 is what a clean pass returns, so a run

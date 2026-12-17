@@ -1,5 +1,6 @@
 #include "../common/common.h"
 #include "../common/fault_log.h"
+#include "../common/fault_inject.h"
 #include <vector>
 #include <chrono>
 #include <string>
@@ -83,13 +84,13 @@ __global__ void memory_read_kernel(uint4* data, size_t n, uint4* sink, int loops
 }
 
 // --- VERIFICATION KERNEL ---
-__global__ void verify_memory_read_kernel(uint4* data, size_t n, unsigned int* err_count, int init_pattern, PantheonFaultLog fault_log) {
+__global__ void verify_memory_read_kernel(uint4* data, size_t n, unsigned int* err_count, int init_pattern, PantheonFaultLog fault_log, PantheonInject inject) {
     // Grid-stride like the init kernel: the launch grid is capped, so a plain
     // bounds check would silently verify only the first ~67M elements of a
     // large-VRAM allocation.
     size_t stride = blockDim.x * gridDim.x;
     for (size_t offset = blockIdx.x * blockDim.x + threadIdx.x; offset < n; offset += stride) {
-        uint4 actual = data[offset];
+        uint4 actual = pantheon_inject_load(inject, data, n, offset, data[offset]);
         
         // Recalculate the exact expected base for this specific memory address
         uint32_t expected_val;
@@ -160,6 +161,13 @@ int main(int argc, char* argv[]) {
 
     normalize_kernel_launch_config(block_size, grid_size, kernel_loops, warmup_iters, sync_mode);
 
+    PantheonInjectHost inject;
+    if (!pantheon_inject_from_argv(argc, argv, &inject)) return 1;
+    if (inject.enabled && !verify_mode) {
+        std::cerr << "[PANTHEON] --inject_spec requires --verify." << std::endl;
+        return 1;
+    }
+
     // --- 1. SET SYNC MODE ---
 #if defined(__HIP_PLATFORM_AMD__) || defined(__HIP__) || defined(__HIP_PLATFORM_HCC__)
     unsigned int sync_flag = hipDeviceScheduleBlockingSync;
@@ -224,6 +232,7 @@ int main(int argc, char* argv[]) {
     int init_grid = init_launch_grid_size(prop, num_elements, block_size);
     LAUNCH_KERNEL(init_memory_read_kernel, init_grid, block_size, d_data, num_elements, inject_error, init_pattern);
     CHECK(hipDeviceSynchronize());
+    pantheon_inject_begin(inject, "memory_read", num_elements);
 
     // --- PHASE 2: WARMUP PHASE ---
     if (warmup_iters > 0) {
@@ -265,12 +274,14 @@ int main(int argc, char* argv[]) {
             : pantheon_fault_log_create(PANTHEON_FAULT_LOG_DEFAULT_CAPACITY);
 
         int verify_grid = init_launch_grid_size(prop, num_elements, 256);
-        LAUNCH_KERNEL(verify_memory_read_kernel, verify_grid, 256, d_data, num_elements, d_err_count, init_pattern, fault_log);
+        PantheonInject inject_now = pantheon_inject_now(inject);
+        LAUNCH_KERNEL(verify_memory_read_kernel, verify_grid, 256, d_data, num_elements, d_err_count, init_pattern, fault_log, inject_now);
         CHECK(hipDeviceSynchronize());
         
         unsigned int h_err_count = 0;
         CHECK(hipMemcpy(&h_err_count, d_err_count, sizeof(unsigned int), hipMemcpyDeviceToHost));
         CHECK(hipFree(d_err_count));
+        pantheon_inject_report(inject, inject_now, h_err_count);
 
         if (!fault_map_path.empty()) {
             pantheon_fault_log_write(fault_log, fault_map_path.c_str(),

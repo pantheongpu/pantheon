@@ -1,4 +1,5 @@
 #include "../common/common.h"
+#include "../common/fault_inject.h"
 #include <chrono>
 #include <string>
 #include <iostream>
@@ -59,13 +60,13 @@ __global__ void int_virus_kernel(int iters, unsigned int* sink, int inject_error
 }
 
 // --- VERIFICATION KERNEL ---
-__global__ void verify_int_kernel(unsigned int* sink, unsigned int* golden_sink, unsigned int expected_launches, unsigned int* err_count, unsigned int init_offset) {
+__global__ void verify_int_kernel(unsigned int* sink, unsigned int* golden_sink, unsigned int expected_launches, unsigned int* err_count, unsigned int init_offset, PantheonInject inject) {
     size_t tid = blockIdx.x * blockDim.x + threadIdx.x;
     
     // Calculate expected accumulated value. 
     // Unsigned integer overflow safely mirrors the wrap-around additions happening on the GPU.
     unsigned int expected_val = (golden_sink[tid] * expected_launches) + init_offset;
-    unsigned int actual_val = sink[tid];
+    unsigned int actual_val = pantheon_inject_scalar(inject, tid, sink[tid]);
     
     if (actual_val != expected_val) {
         unsigned int xor_bits = expected_val ^ actual_val;
@@ -122,6 +123,13 @@ int main(int argc, char* argv[]) {
     }
 
     normalize_kernel_launch_config(block_size, grid_size, kernel_loops, warmup_iters, sync_mode);
+
+    PantheonInjectHost inject;
+    if (!pantheon_inject_from_argv(argc, argv, &inject)) return 1;
+    if (inject.enabled && !verify_mode) {
+        std::cerr << "[PANTHEON] --inject_spec requires --verify." << std::endl;
+        return 1;
+    }
 
     // --- 1. SET SYNC MODE ---
 #if defined(__HIP_PLATFORM_AMD__) || defined(__HIP__) || defined(__HIP_PLATFORM_HCC__)
@@ -248,13 +256,16 @@ int main(int argc, char* argv[]) {
         unsigned int init_offset = (init_pattern == 1) ? 0xFFFFFFFF : 0x00000000;
 
         int verify_blocks = (total_threads + 255) / 256;
-        LAUNCH_KERNEL(verify_int_kernel, verify_blocks, 256, d_sink, d_golden_sink, kernel_launches, d_err_count, init_offset);
+        pantheon_inject_begin(inject, "int_virus", total_threads);
+        PantheonInject inject_now = pantheon_inject_now(inject);
+        LAUNCH_KERNEL(verify_int_kernel, verify_blocks, 256, d_sink, d_golden_sink, kernel_launches, d_err_count, init_offset, inject_now);
         CHECK(hipDeviceSynchronize());
         
         unsigned int h_err_count = 0;
         CHECK(hipMemcpy(&h_err_count, d_err_count, sizeof(unsigned int), hipMemcpyDeviceToHost));
         CHECK(hipFree(d_err_count));
         CHECK(hipFree(d_golden_sink));
+        pantheon_inject_report(inject, inject_now, h_err_count);
 
         // Say so on success too. Silence is indistinguishable from a
         // verification that never ran, which is how a self-test that
