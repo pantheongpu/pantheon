@@ -84,7 +84,9 @@ __device__ __forceinline__ unsigned int pantheon_alu_record(unsigned int hits) {
     return (pantheon_smid() << 24) | (hits > 0xffffffu ? 0xffffffu : hits);
 }
 
-// --value_sweep: thread groups run the same chaotic map scaled by 2^k. Scaling
+// Value sweep (on by default, --no_value_sweep turns it off): after the timed
+// loop, one extra verified launch in which thread groups run the same chaotic
+// map scaled by 2^k. Scaling
 // by a power of two is exact, so every group's result is 2^k times the
 // unscaled one, bit for bit, and one reference still checks every thread;
 // but the operands now cover many binades instead of one. Warp 0 has k = 0.
@@ -179,6 +181,16 @@ inline bool pantheon_alu_from_argv(int argc, char* argv[], PantheonAluHost* out)
 inline bool pantheon_has_flag(int argc, char* argv[], const char* flag) {
     for (int i = 1; i < argc; ++i) if (std::string(argv[i]) == flag) return true;
     return false;
+}
+
+// A self-check that is on by default: --no_<name> turns it off, and --<name>
+// is still accepted (it changes nothing). Used for the checks that a
+// deterministic arithmetic-unit defect would otherwise slip past: the
+// cross-SM reference, the full accumulator check and the value sweep.
+inline bool pantheon_check_on(int argc, char* argv[], const char* name) {
+    const std::string off = std::string("--no_") + name;
+    for (int i = 1; i < argc; ++i) if (off == argv[i]) return false;
+    return true;
 }
 
 // Ground truth for one verified pass. `rec` is the pass that was checked;
