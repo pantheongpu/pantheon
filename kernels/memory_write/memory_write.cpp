@@ -82,15 +82,25 @@ __global__ void verify_memory_write_kernel(uint4* data, size_t n, unsigned int* 
 
         // Verify all 4 vector components
         if (actual.x != expected_val || actual.y != expected_val || actual.z != expected_val || actual.w != expected_val) {
-            uint32_t xor_val = actual.x ^ expected_val;
+            // Report the first word of the element that differs. Reporting
+            // word 0 unconditionally printed Exp == Act and XOR 0 for a fault
+            // in words 1..3, which left the bit position unknown downstream.
+            uint32_t act_val = actual.x;
+            int act_comp = 0;
+            if (actual.x == expected_val) {
+                if (actual.y != expected_val) { act_val = actual.y; act_comp = 1; }
+                else if (actual.z != expected_val) { act_val = actual.z; act_comp = 2; }
+                else { act_val = actual.w; act_comp = 3; }
+            }
+            uint32_t xor_val = act_val ^ expected_val;
             // Cap prints so a widescale corruption cannot flood the log.
             if (*err_count < 5) {
-                printf("[SDC FAULT][Memory_WRITE] Write/Retention Error! VA: %p | Exp: 0x%08x | Act: 0x%08x | XOR: 0x%08x\n",
-                       (void*)&data[offset], expected_val, actual.x, xor_val);
+                printf("[SDC FAULT][Memory_WRITE] Write/Retention Error! VA: %p | Exp: 0x%08x | Act: 0x%08x | XOR: 0x%08x | Word: %d\n",
+                       (void*)&data[offset], expected_val, act_val, xor_val, act_comp);
             }
             
             // Record the full location for the fault map; console output is capped.
-            pantheon_fault_log_append(fault_log, (unsigned long long)offset, expected_val, actual.x);
+            pantheon_fault_log_append(fault_log, (unsigned long long)offset, expected_val, act_val);
 
             // Report the error back to the host
             atomicAdd(err_count, 1);
